@@ -6,6 +6,9 @@ python=$(command -v python3)
 state="$HOME/Library/Application Support/Claude Chat Index"
 plist="$HOME/Library/LaunchAgents/local.claude-chat-sync.plist"
 mkdir -p "$state" "$HOME/Library/LaunchAgents"
+skill="$HOME/.claude/skills/claude-sync-sidebar"
+mkdir -p "$skill"
+cp "$here/skills/claude-sync-sidebar/SKILL.md" "$skill/SKILL.md"
 [ -f "$state/state.json" ] || print '{"logins": [], "seen": {}}' > "$state/state.json"
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,4 +25,5 @@ cat > "$plist" <<PLIST
 PLIST
 launchctl bootout "gui/$UID/local.claude-chat-sync" 2>/dev/null || true
 launchctl bootstrap "gui/$UID" "$plist"
+print "Sidebar skill installed: run /claude-sync-sidebar in Desktop after switching accounts."
 print "Installed. Check: launchctl list | grep claude-chat-sync"

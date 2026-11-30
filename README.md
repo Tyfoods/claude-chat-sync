@@ -2,25 +2,50 @@
 
 Keeps your Claude Desktop **Code** chats visible on every Claude account you sign in to on the same computer, on macOS and Windows. Not affiliated with or endorsed by Anthropic. It reads and writes Claude Desktop's own local chat-list files, which are undocumented, so an app update can break it. Back up `claude-code-sessions` first (see below for where it is), and follow the terms of your Claude plan.
 
-It copies only the chat *index* files (titles, model, activity, where the chat lives), not transcripts. Claude Desktop itself keeps the transcripts, sign-ins, permissions and bridges.
+It copies the chat *index* files (titles, model, activity, where the chat lives), not transcripts. Claude Desktop itself keeps the transcripts, sign-ins, permissions and bridges. Custom sidebar group names and which chats are filed in each group are collected in a plan. After switching accounts, run the installed sidebar skill to apply that plan through Desktop tools (see below).
 
 ## How it works
 One script, `sync_claude_chats.py`, does the same thing on both systems. Only where Claude keeps its files and how Claude is quit and reopened differ.
 - Claude Desktop keeps one chat list per account and organization: `claude-code-sessions/<account>/<org>/local_*.json` in its data folder.
 - The script runs every 60 seconds. For each chat it finds the newest copy across those folders and writes it into the others. For the account that's currently open, it never overwrites a chat entry already there, but it does add chats that are missing. It never brings back a chat you deleted from that account's list.
-- It learns each new sign-in by reading `[LocalSessionManager] Initialization succeeded` lines in Claude's `main.log`, and only for the account Claude has open. If Claude is running and its config and log disagree on which account is open (for example mid-switch), it writes nothing that pass.
+- It also discovers existing account/org directories across supported profiles, so rotated logs do not hide a source.
+- It learns each new sign-in by reading `[LocalSessionManager] Initialization succeeded` lines in Claude's `main.log`, and only for the account Claude has open. If Claude is running and its config and log disagree on which account is open (for example mid-switch), it copies no chats that pass and marks the sidebar plan unavailable.
 - Claude Desktop reads a sign-in's chat list once, when that sign-in opens. So the first time most of an open sign-in's list arrives in one pass, the script asks Claude to quit the normal way and reopens it, once per sign-in. It waits while a Code turn is running (Claude logs that). If a turn keeps running for 30 minutes, it asks you to reopen Claude yourself instead. It never force-closes Claude.
   - macOS: a normal quit, as with Cmd-Q, so Claude still asks before stopping running work.
   - Windows: the request Windows sends when an installer needs an app closed. Claude answers it with its own orderly quit.
-- It's a dry run unless `--apply` is given. `--root` points it at a copy of Claude's data folder, `--no-reopen` leaves a due reopen to a later pass.
+- Chat-index writes require `--apply`. Every pass, including a dry run, publishes `sidebar-plan.json` in the sync state folder. `--root` points it at a copy of Claude's data folder, `--no-reopen` leaves a due reopen to a later pass.
 - State and log (`state.json`, `sync.log`): `~/Library/Application Support/Claude Chat Index/` on macOS, `%USERPROFILE%\.claude-chat-index\` on Windows. Not under AppData there: Windows redirects AppData writes made from inside the Store app, such as a Claude Code session running this script, into the app's private storage, where the scheduled task never sees them.
+
+## Sidebar groups after switching accounts
+
+The script copies Chromium local-storage files into private temporary scratch, then reads group names and explicit chat-to-group assignments from every profile's account/org scopes. It never opens the live LevelDB `LOCK`, loads a database library, or writes a sidebar database. Config, logs and chat JSON are also decoded from private file copies. On Windows every source copy opens a read-only `CreateFileW` handle with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, closes it immediately after copying, and never requests deletion semantics. Source-stamp checks reject files changed during copying; no source handle denies Desktop rename/delete access. Copies are removed after reading; use `TMPDIR` (Windows: `TEMP`) to choose the scratch location.
+
+One private version-3 `sidebar-plan.json` in the state folder holds the desired union of groups by exact name, each known chat's filing (`group` name or null), destinations and observation clocks. A known removal has `apply: true`; an unknown empty baseline has `apply: false` and imposes no filing constraint. This file contains local account/session references and group names; keep it private. Stdout/logs print counts only. A missing/unsupported/changing sidebar or malformed observation state attempts to publish an unavailable plan, retains previous compatible observations and leaves ordinary chat sync running. Failed publication or invalidation can leave an old ready file on disk. The skill therefore requires its own fresh plan-mode command to succeed with zero unavailable counts and the published `request` to match a new per-invocation `--sidebar-request` nonce. Neither a recent timestamp nor `ready: true` alone authorizes application. A lock-busy/skipped/failed command or failed replacement cannot authenticate the old plan; no partial union is applied.
+
+Both installers install `skills/claude-sync-sidebar/SKILL.md` into `~/.claude/skills/claude-sync-sidebar/`. After switching accounts, open a Claude Code chat **inside Claude Desktop** and run:
+
+    /claude-sync-sidebar
+
+The skill refreshes the plan for its own invocation, then reads current groups and chat memberships through the exposed sidebar tools. It reuses exact-name groups, creates missing groups with `create_group` and files chats with `move_sessions`, reading back affected memberships. Missing chats await chat sync; duplicate groups are retained. Unsupported or unreadable requirements remain unresolved. A fully settled plan makes zero mutation calls. For a custom `--state-dir`, tell the skill that location. You can also refresh the observation plan without applying chat sync:
+
+    python3 -I sync_claude_chats.py
+
+Use `python -I .\sync_claude_chats.py` on Windows. A dry run writes only sync-owned state (the plan and sync lock), never Desktop data. The skill performs its own fresh refresh with `--sidebar-request <fresh UUID hex>`; a manually refreshed or scheduled plan alone is not application authority. Installing the skill does not grant tool availability.
+
+Filings use the most recently **observed semantic change**, independently of chat activity. Retained database versions can order assignment transitions within one profile; delivered values inherit the previous winner's clock. Desktop stores no per-filing timestamp: conflicting edits predating observation, compacted transitions, or edits on different profiles between polls cannot always be ordered chronologically. Ties prefer a nonempty filing then stable source order (retained transitions rank within one database). A known later removal can win; an untouched empty scope does not erase explicit state. Group deletion is not propagated. Version 3 resets the unlanded version-1/2 observation baselines because their fingerprints differ.
+
+**Carried:** group names and which chats are filed in each group. **Not carried:** nesting, filing exceptions (`filedApart` / `filingStars`), group order or order within a group. Desktop 7.37095.0's exposed sidebar tools can create groups and move chats, but cannot set and completely read back the excluded organization state. Every sidebar change stays with the app's tools; the script never writes Desktop's database to fill those gaps. A move can affect family members according to Desktop's existing behavior, so the skill checks affected memberships and reports unresolved differences rather than changing parentage or exception flags.
+
+General pins (`set_pinned`), archive/unread state, layout, icons/colors and legacy mirror storage remain Desktop-owned. The chat-index history allowlist is unchanged from the base: it carries native `spawnedFrom` / `forkedFromSessionId` metadata, with no added manual-parent, detach or fork-point fields. App schema changes or concurrent compaction can defer observation; Windows source-handle/ACL behavior and in-app delivery need separate verification.
+
+There is no LevelDB writer, write journal, sidebar backup/restore command, startup gate, maintenance callback or rollout switch. The existing chat-index first-fill reopen remains; applying sidebar groups is a person-invoked tool operation after switching accounts.
 
 ## Install (macOS)
 Needs Python 3 and Claude Desktop in /Applications. Back up `~/Library/Application Support/Claude*/claude-code-sessions`. From this folder:
 
     ./install.sh
 
-It's safe to run again: it updates the launch agent and keeps the existing state. Check it with `launchctl list | grep claude-chat` and `sync.log`.
+It's safe to run again: it refreshes the sidebar skill, updates the launch agent and keeps the existing state. Check it with `launchctl list | grep claude-chat` and `sync.log`.
 
 ## Install (Windows)
 Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install: `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`). Keep this folder outside AppData, such as `%USERPROFILE%\claude-chat-sync`. Do a dry run, then install the scheduled task. In PowerShell, from this folder:
@@ -28,9 +53,9 @@ Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install
     python -I -B .\sync_claude_chats.py
     .\install.ps1
 
-It's safe to run again: it updates the scheduled task and keeps the existing state. Check it with `Get-ScheduledTaskInfo claude-chat-sync` and `sync.log`. Remove it with `Unregister-ScheduledTask -TaskName claude-chat-sync`.
+It's safe to run again: it refreshes the sidebar skill, updates the scheduled task and keeps the existing state. Check it with `Get-ScheduledTaskInfo claude-chat-sync` and `sync.log`. Remove it with `Unregister-ScheduledTask -TaskName claude-chat-sync`.
 
-Tested on Windows 10 with the Store (MSIX) install and Python 3.11.
+The original chat-index sync was tested on Windows 10 with the Store (MSIX) install and Python 3.11; the sidebar workflow has not been verified on Windows.
 
 ## License
 MIT. See LICENSE.
