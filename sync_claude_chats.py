@@ -11,8 +11,9 @@ Rules:
 - If the open account cannot be established, no chats are copied and the sidebar plan is unavailable.
 - Sidebar databases are only copied and read; the claude-sync-sidebar skill applies the plan through Desktop tools.
 - Transcripts, sign-ins and settings are never touched.
-- Claude reads a list when that sign-in opens. The first time most of the open list arrives in one pass, Claude is
-  asked to quit the normal way and reopened, once. That waits while a Code turn is running, and never force-closes.
+- Claude reads a list when that sign-in opens. When a pass adds to the list on screen a chat the same Claude already
+  held under another sign-in, Claude is asked to quit the normal way and reopened. That waits while a Code turn is
+  running, and never force-closes.
 """
 import argparse
 import csv
@@ -164,6 +165,7 @@ def upgrade(state, profiles):
         for target in targets:
             seen[target] = sorted(set(seen.get(target, [])) | set(names))
     state["seen"] = seen
+    state.pop("reopened", None)  # Reopens were once limited to one per sign-in; that record is no longer read.
 
 
 def chat_folders(profiles, logins, latest):
@@ -193,8 +195,8 @@ def plan(folders, state):
     if stamps == state.get("stamps"):
         return None, state["seen"], stamps, []
 
-    records, marks, newest = {}, {}, {}
-    for key, (folder, *_) in folders.items():
+    records, marks, newest, held = {}, {}, {}, {}
+    for key, (folder, profile, *_) in folders.items():
         rows = records[key] = {}
         for path in folder.glob("local_*.json"):
             try:
@@ -205,13 +207,14 @@ def plan(folders, state):
             if row.get("sessionId", "") + ".json" != path.name:
                 raise Unsure("a chat file's name does not match its session id")
             rows[path.name] = row
+            held.setdefault(path.name, set()).add(profile.root)
             if path.name not in newest or revision(row) > revision(newest[path.name]):
                 newest[path.name] = row
 
     actions, seen, filled = [], dict(state["seen"]), []
-    for key, (folder, _, is_open, shown) in folders.items():
+    for key, (folder, profile, is_open, shown) in folders.items():
         rows, known = records[key], set(state["seen"].get(key, []))
-        added = 0
+        stale = False
         for name, source in newest.items():
             old = rows.get(name)
             if old is None and name in known:
@@ -224,10 +227,12 @@ def plan(folders, state):
                 row["isStarred"] = source.get("isStarred", False)
             path = folder / name
             actions.append((path, row, old is None, marks.get(path)))
-            added += old is None
+            # Claude read the list on screen when this sign-in opened. A chat the same Claude already held under
+            # another sign-in existed then, so the screen lacks it until Claude reopens. A chat only another running
+            # profile holds may be newer than this sign-in, so it never makes this one reopen.
+            stale |= shown and old is None and profile.root in held[name]
         seen[key] = sorted(known | set(rows) | set(newest))
-        # A first sign-in shows a near-empty list; most of it arriving now means the list on screen is stale.
-        if shown and added > len(rows) and key not in state["reopened"]:
+        if stale:
             filled.append(key)
     return actions, seen, stamps, filled
 
@@ -751,7 +756,6 @@ def run(system, state_dir, apply, may_reopen, request=None):
 def sync_pass(system, state_dir, apply, may_reopen, request):
     state_file = state_dir / "state.json"
     state = read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
-    state.setdefault("reopened", [])
     before = json.dumps(state, sort_keys=True)
     profiles = system.profiles()
     upgrade(state, profiles)
@@ -790,8 +794,7 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
         state["seen"], state["stamps"] = seen, stamps
         for key in filled:
             profile = folders[key][1]
-            state["reopened"].append(key)
-            state["reopen"] = {"root": str(profile.root), "pid": profile.pid, "since": time.time()}
+            state["reopen"] ={"root": str(profile.root), "pid": profile.pid, "since": time.time()}
         if actions:
             message = f"APPLIED {result}"
     elif not apply:
