@@ -48,7 +48,7 @@ Needs Python 3 and Claude Desktop in /Applications. Back up `~/Library/Applicati
 It's safe to run again: it refreshes the sidebar skill, updates the launch agent and keeps the existing state. Check it with `launchctl list | grep claude-chat` and `sync.log`.
 
 ## Install (Windows)
-Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install: `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`). Keep this folder outside AppData, such as `%USERPROFILE%\claude-chat-sync`. Do a dry run, then install the scheduled task. In PowerShell, from this folder:
+Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install: `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`, or `%LOCALAPPDATA%\Claude-Data\claude_*` on newer builds). Keep this folder outside AppData, such as `%USERPROFILE%\claude-chat-sync`. Do a dry run, then install the scheduled task. In PowerShell, from this folder:
 
     python -I -B .\sync_claude_chats.py
     .\install.ps1
