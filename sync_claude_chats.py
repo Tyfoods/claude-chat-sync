@@ -990,6 +990,8 @@ class Windows:
     def find_roots(self):
         """Include conventional and Store profiles, including additional profiles."""
         candidates = list(self.local.glob("Packages/Claude_*/LocalCache/Roaming/Claude*"))
+        # Newer Store builds keep their data outside the package, in %LOCALAPPDATA%\Claude-Data\<package name>.
+        candidates += list(self.local.glob("Claude-Data/*"))
         candidates += list(self.roaming.glob("Claude*"))
         found = {p.resolve() for p in candidates if (p / "claude-code-sessions").is_dir()}
         if not found:
