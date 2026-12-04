@@ -60,13 +60,15 @@ def private_scratch():
     with tempfile.TemporaryDirectory(prefix="claude-sidebar-", dir=READ_SCRATCH) as name:
         folder = Path(name)
         if os.name == "nt" and READ_SCRATCH is None:
-            result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
-                                    capture_output=True, text=True, check=True)
+            # The scheduled task runs under pythonw, which has no console, so each console tool would
+            # otherwise get a console window of its own that flashes up every pass.
+            result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True,
+                                    text=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
             sid = next(csv.reader(result.stdout.splitlines()))[-1]
             if not re.fullmatch(r"S-1-[0-9-]+", sid):
                 raise Unsure("could not establish private scratch permissions")
             subprocess.run(["icacls", str(folder), "/inheritance:r", "/grant:r", "*" + sid + ":(OI)(CI)F"],
-                           capture_output=True, check=True)
+                           capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
         elif os.name != "nt":
             folder.chmod(0o700)
         yield folder
