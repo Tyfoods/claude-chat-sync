@@ -879,17 +879,38 @@ class Mac:
 
     def profiles(self):
         roots = [self.root_override] if self.root_override else sorted(self.SUPPORT.glob("Claude*"))
-        result = []
+        result, mains = [], self.mains()
         for root in roots:
             if not (root / "claude-code-sessions").is_dir():
                 continue
             config = read(root / "config.json")
-            pid = config.get("updaterRunningInstance", {}).get("pid")
-            cmd = self.command(pid) if pid else ""
-            running = cmd.startswith(self.APP + "/Contents/MacOS/Claude") and (
-                f"--user-data-dir={root}" in cmd or root.name == "Claude" and "--user-data-dir" not in cmd)
-            result.append(Profile(root, config.get("lastKnownAccountUuid"), running, pid if running else None, None))
+            own = re.compile(re.escape(f"--user-data-dir={root}") + r"/?(?= -|$)")
+            pids = [pid for pid, cmd in mains.items()
+                    if own.search(cmd) or root.name == "Claude" and "--user-data-dir" not in cmd]
+            if len(pids) > 1:
+                raise Unsure("Claude is starting or quitting")
+            result.append(Profile(root, config.get("lastKnownAccountUuid"), bool(pids), pids[0] if pids else None, None))
         return result
+
+    def mains(self):
+        """Command line of each Claude Desktop main process of this user, by process id. Claude's config no longer
+        records its process id (gone in 19.9903.1), so the processes themselves are the only evidence that it is open."""
+        import ctypes
+        proc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        proc.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        proc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        pids = (ctypes.c_int * 65536)()
+        size = proc.proc_listpids(4, os.getuid(), pids, ctypes.sizeof(pids))  # 4: PROC_UID_ONLY.
+        listed = set(pids[:max(size, 0) // ctypes.sizeof(ctypes.c_int)])
+        if os.getpid() not in listed:
+            raise Unsure("could not list processes")  # Never guess that a denied probe means Desktop is closed.
+        exe, path, found = self.APP + "/Contents/MacOS/Claude", ctypes.create_string_buffer(4096), {}
+        for pid in listed - {0}:
+            if proc.proc_pidpath(pid, path, len(path)) > 0 and path.value.endswith(b"/Contents/MacOS/Claude"):
+                cmd = self.command(pid)
+                if cmd.startswith(exe):  # Otherwise it is another app, or it exited since it was listed.
+                    found[pid] = cmd
+        return found
 
     @staticmethod
     def command(pid):
