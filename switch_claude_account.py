@@ -34,11 +34,19 @@ import sync_claude_chats as sync  # noqa: E402
 
 SETTINGS = "claude_desktop_config.json"
 LIMITS = "usage-limits.json"
-WEEK = 7 * 86400
+DAY = 86400
+WEEK = 7 * DAY
 TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
+
+# Claude's own marks on a chat it was still working on when it quit, and what would hold a resume back. It resumes the
+# marked chats by itself the next time it opens; REMOTE asks it the same way to reconnect Remote Control.
+CUT_OFF = """interruptedByQuitAt interruptedUnseenResume interruptedAwaitingPerson interruptedByQuitFor interruptedAgentsOnly
+interruptedAtPermissionsCard interruptedInMadeFolder interruptedByAppCrash quitCutOthersTurn turnOpenAt turnOpenFor
+lastTurnCutShort stoppedUntilPersonSends""".split()
+REMOTE = "remoteControlLiveAtUpdateQuit"
 
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
 
@@ -81,7 +89,8 @@ def last_open(profiles, sign_ins):
 # Usage ---------------------------------------------------------------------------------------------------------------
 
 def recent_turns(profile, since):
-    """(time, reset time or None) for each recent answer in this account's chats; a reset time marks a refusal."""
+    """(chat, time, reset time or None) for each recent answer in this account's chats, oldest first within a chat; a
+    reset time marks a usage-limit stop."""
     for path in chat_list(profile).glob("local_*.json"):
         chat = sync.read(path)
         if (chat.get("lastActivityAt") or 0) / 1000 < since or not (chat.get("cliSessionId") and chat.get("cwd")):
@@ -104,9 +113,9 @@ def recent_turns(profile, since):
             if turn.get("error") == "rate_limit":
                 limit = (turn.get("apiErrorParams") or {}).get("rate_limit_info") or turn.get("quotaLimits") or {}
                 if limit.get("resetsAt"):
-                    yield at, limit["resetsAt"]
+                    yield chat["sessionId"], at, limit["resetsAt"]
             elif not turn.get("isApiErrorMessage"):
-                yield at, None
+                yield chat["sessionId"], at, None
 
 
 def read_usage(system, state_dir):
@@ -119,7 +128,7 @@ def read_usage(system, state_dir):
     limits = {account: tuple(row) for account, row in sync.read(saved).items()} if saved.exists() else {}
     answered = {}
     source = last_open(profiles, sign_ins)
-    for at, resets in recent_turns(source, now - WEEK) if source else ():
+    for _, at, resets in recent_turns(source, now - WEEK) if source else ():
         index = bisect_right(starts, at) - 1
         if index < 0:
             continue  # Before the oldest sign-in still in Claude's log.
@@ -181,6 +190,19 @@ def written(profile):
     return {path.name: path.stat().st_mtime_ns for path in chat_list(profile).glob("local_*.json")}
 
 
+def working_chats(system):
+    """The chats Claude is working on right now, from Claude Code's own list of its running sessions."""
+    found = set()
+    for path in (Path.home() / ".claude" / "sessions").glob("*.json"):
+        try:
+            run = sync.read(path)
+        except (FileNotFoundError, ValueError):
+            continue  # It ended, or is being written this moment.
+        if run.get("entrypoint") == "claude-desktop" and run.get("status") == "busy" and system.alive(run["pid"]):
+            found.add(run.get("hostSessionId"))
+    return found
+
+
 def carry_chats(state, leaving, target):
     """Bring one account's closed chat list up to date from another's. What is set on a chat, such as archived, comes from
     the account where Claude wrote it last."""
@@ -190,11 +212,61 @@ def carry_chats(state, leaving, target):
     actions, state["seen"], _, _ = sync.plan(folders, {**state, "stamps": None}, own)
     sync.write(actions)
     state.pop("stamps", None)  # The next full pass looks at every account again.
+    hand_over_work(leaving, target)
+    continue_after_limit(leaving, target)
 
 
-def bring_chats(system, state_dir, source, target, say):
+def mark_work(profile, working):
+    """Put Claude's own marks on the chats that closing it cut off, and on those with Remote Control on, where it did not
+    get to them itself. Claude still checks each: that the last turn was cut off, and that Remote Control is allowed."""
+    now = int(time.time() * 1000)
+    for path in chat_list(profile).glob("local_*.json"):
+        row, marks = sync.read(path), {}
+        if path.stem in working and not row.get("interruptedByQuitAt"):
+            marks = {"interruptedByQuitAt": now, "interruptedAwaitingPerson": False}
+        if sync.remote_on(row) and (row.get("lastActivityAt") or 0) > now - WEEK * 1000:
+            marks[REMOTE] = {"at": now, "accountId": profile.account}
+        if marks and not row.get("isArchived"):
+            sync.save(path, row | marks)
+
+
+def hand_over_work(leaving, target):
+    """Move the marks to the account that opens next, so Claude resumes and reconnects those chats there, by its own
+    rules, and not a second time in the account it left."""
+    for path in chat_list(leaving).glob("local_*.json"):
+        row, there = sync.read(path), chat_list(target) / path.name
+        cut_off = row.get("interruptedByQuitAt") or row.get("turnOpenAt")
+        if row.get("isArchived") or not (cut_off or row.get(REMOTE)) or not there.is_file():
+            continue
+        chat = sync.read(there)
+        if cut_off:  # With a mark missing, Claude waits for the person; so take each as it is, null included.
+            chat = {k: v for k, v in chat.items() if k not in CUT_OFF} | {k: row[k] for k in CUT_OFF if k in row}
+        if row.get(REMOTE):
+            chat |= {k: row[k] for k in sync.REMOTE_CHOICE if k in row}
+            chat[REMOTE] = {"at": int(time.time() * 1000), "accountId": target.account}
+        sync.save(there, chat)
+        sync.save(path, {k: v for k, v in row.items() if k not in ("interruptedByQuitAt", "turnOpenAt", REMOTE)})
+
+
+def continue_after_limit(leaving, target):
+    """Claude can continue a chat that a usage limit stopped once the limit resets, and keeps a record of each in its
+    settings. Write that record, due now, for the chats stopped in the past day, unless the person turned this off."""
+    since = time.time() - DAY
+    last = {chat: (at, resets) for chat, at, resets in recent_turns(leaving, since)}
+    stopped = [chat for chat, (at, resets) in last.items() if resets and at > since]
+    file = target.root / SETTINGS
+    settings = sync.read(file) if file.exists() else {}
+    choices = settings.setdefault("preferences", {}).setdefault("epitaxyPrefs", {})
+    if stopped and choices.get(f"autoResumeRateLimitOptIn.{target.account}") is not False:
+        due = {"resetsAt": int(time.time()), "attempt": 0, "optedIn": True, "armed": True}
+        choices.setdefault(f"autoResumeRateLimit.{target.account}", {}).update(dict.fromkeys(stopped, due))
+        sync.save(file, settings)
+
+
+def bring_chats(system, state_dir, source, target, working, say):
     """With Claude closed, bring the target's chat list up to date. After a restart Claude opens on Main by itself, so the
-    account opened by the last switch can hold newer chats than the one just on screen; its list comes over first."""
+    account opened by the last switch can hold newer chats than the one just on screen; its list comes over first.
+    working: the chats that closing Claude cut off."""
     state_file = state_dir / "state.json"
     state = sync.read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
     last = next((p for p in system.data_folders() if str(p.root) == state.get("switched_to")), None)
@@ -205,6 +277,8 @@ def bring_chats(system, state_dir, source, target, say):
     say("Copying your chats. The first time takes longer…" if everywhere else "Bringing your chats over…")
     for profile in stops:
         chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+    for profile in {p.root: p for p in (last, source) if p in stops}.values():
+        mark_work(profile, working if profile is source else set())
     for leaving, following in zip(stops, stops[1:]):
         if leaving.root != following.root:
             carry_chats(state, leaving, following)
@@ -223,13 +297,14 @@ def newest(system):
 def switch(system, state_dir, target, source, say):
     """Close Claude, bring the target's chats up to date, and open Claude on it. source: the account just on screen."""
     with no_other_copy(system, state_dir, say):
+        working = working_chats(system)
         for profile in system.data_folders():
             if profile.running:
-                say(f"Closing Claude on {account_name(profile)}…")
+                say(f"Closing Claude on {account_name(profile)}…{system.QUIT_TIP}")
                 if not system.quit(profile):
                     raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
         try:
-            bring_chats(system, state_dir, source, target, say)
+            bring_chats(system, state_dir, source, target, working, say)
         except Exception:
             system.open(source or target)  # Never leave the person with Claude closed.
             raise
@@ -273,7 +348,8 @@ def go(system, state_dir, name, say):
         switch(system, state_dir, target, newest(system), say)
     else:
         sign_in_and_fill(system, state_dir, target, say)
-    say(f"Claude is open on {name}. To carry on in a chat that stopped, open it and type: continue")
+    say(f"Claude is open on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
+        "within a few minutes. If one does not, open it and type: continue")
 
 
 # Tryout --------------------------------------------------------------------------------------------------------------
@@ -350,9 +426,9 @@ def try_out(system, say):
 class Window:
     def __init__(self, system, state_dir):
         import tkinter
-        from tkinter import messagebox, simpledialog, ttk
+        from tkinter import simpledialog, ttk
         self.system, self.state_dir, self.ttk = system, state_dir, ttk
-        self.messagebox, self.simpledialog = messagebox, simpledialog
+        self.simpledialog = simpledialog
         self.done, self.working, self.usage = queue.Queue(), False, {}
         self.top = tkinter.Tk()
         self.top.title("Switch Claude Account")
@@ -360,7 +436,8 @@ class Window:
         self.top.protocol("WM_DELETE_WINDOW", self.close)
         page = ttk.Frame(self.top, padding=20)
         page.grid()
-        ttk.Label(page, text="Switching closes Claude and opens it on the other account, with the same Code chats.",
+        ttk.Label(page, text="Switching closes Claude and opens it on the other account, with the same Code chats. "
+                  "Chats that are working carry on there by themselves.",
                   wraplength=460).grid(sticky="w", pady=(0, 14))
         self.rows = ttk.Frame(page)
         self.rows.grid(sticky="ew")
@@ -418,12 +495,6 @@ class Window:
         say("")
 
     def go(self, name):
-        _, busy = sync.read_log(self.system.logs())
-        if busy and not self.messagebox.askokcancel(
-                "Switch Claude Account", "A chat is still working. Switching closes Claude and stops it. "
-                "Everything it has done so far is saved. Switch anyway?"):
-            return
-
         def job(say):
             self.check_usage(say)  # Before leaving: this is when the limit is freshest.
             go(self.system, self.state_dir, name, say)

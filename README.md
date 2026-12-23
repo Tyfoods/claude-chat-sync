@@ -8,10 +8,12 @@ It copies the chat *index* files (titles, model, activity, where the chat lives)
 
 `switch_claude_account.py` keeps each of your accounts signed in and moves you between them, with the same Code chats. Open **Switch Claude Account** (macOS: `~/Applications`; Windows: double-click `Switch Claude Account.pyw` in this folder, with nothing to install). It lists your accounts with what Claude has recorded about their usage, such as `Out of usage until 5:20 PM`.
 
-- **Switch** closes Claude, brings that account's chat list up to date, and opens Claude on it. To carry on in a chat that stopped at a limit, open it and type `continue`. Switching is always your click; nothing switches by itself.
+- **Switch** closes Claude, brings that account's chat list up to date, and opens Claude on it. Switching is always your click; nothing switches by itself.
 - **Add account…** opens Claude on a new data folder. Sign in there once. Claude then closes and reopens once with your chats. On Windows, sign in with your email address and a code: a Google, Apple or company sign-in finishes in the browser, which hands it to Claude's usual folder instead.
 - The account you already use is **Main**. Each other account has its own data folder, opened with Claude's `--user-data-dir` option: `~/Library/Application Support/Claude-<name>` on macOS, `%USERPROFILE%\.claude-chat-index\accounts\<name>` on Windows. A new folder starts with a copy of your app settings (`claude_desktop_config.json`, which includes local connectors), except the choice to skip permission prompts, which Claude asks for again.
 - Without the window: `python3 -I switch_claude_account.py --list`, `--switch NAME`, `--add NAME`.
+
+**Work carries on by itself.** You can switch while chats are working. Claude has its own way of resuming after it is closed: it marks each chat it was working on and picks those up the next time it opens. The switcher moves those marks to the account it opens, so that work resumes there, and does the same for Remote Control: chats that had it on (and were used in the past week) reconnect. Claude decides how many it starts at once; the rest resume or reconnect when you open them. Chats that a usage limit stopped in the past day are handed to Claude's own continue-after-limit feature, unless you turned that off for the account. A command or background agent that was running stops with Claude, and Claude is told so when it resumes. On macOS, Claude asks before it quits while a chat is working: press **Quit anyway**.
 
 **After a restart** every account is still signed in and your chats are still there. If Claude opens by itself, it opens on Main, so if you were on another account, open Switch Claude Account and press **Switch** on that one, or **Refresh chats** on Main to stay there. Chats and archiving done on either account since the last switch are kept. The switcher does not start by itself.
 
@@ -77,7 +79,7 @@ Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install
 
 This installs the switcher and the sidebar skill. Add `-Background` to also copy chats every 60 seconds with a scheduled task, which you need only if you sign out and in inside Claude. It's safe to run again and keeps the existing state. Check the background copy with `Get-ScheduledTaskInfo claude-chat-sync` and `sync.log`. Remove it with `Unregister-ScheduledTask -TaskName claude-chat-sync`.
 
-The original chat-index sync was tested on Windows 10 with the Store (MSIX) install and Python 3.11; the sidebar workflow and the account switcher have not been verified on Windows.
+The original chat-index sync was tested on Windows 10 with the Store (MSIX) install and Python 3.11; the switcher's tryout passes on Windows 10 with the MSIX install and Python 3.12. The sidebar workflow, and chats resuming by themselves after a switch, have not been verified on Windows yet.
 
 ## License
 MIT. See LICENSE.

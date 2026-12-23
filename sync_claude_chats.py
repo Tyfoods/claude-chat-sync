@@ -40,9 +40,11 @@ HISTORY = """sessionId cliSessionId cwd originCwd model effort effortInherited c
 lastTurnEdgeAt latestUserFrameAt title titleSource titleTurn previousTitles completedTurns lastAssistantUuid
 postTurnSummary postTurnSummaryFor rewindEdges priorCliSessionIds transcriptModelStates sideSessionNotes
 forkedFromSessionId spawnedFrom peerReceipts peerMessaged writtenBranches scheduledTaskId""".split()
-# What the person set on a chat: archived, moved to top level, and its permission mode. Set in the open account; every
-# other account mirrors it, so the next sign-in shows each chat as it was.
-MIRRORED = ("isArchived", "lineageDetached", "lineageDetachedBy", "permissionMode", "bypassChosenInApp", "autoChosenInApp")
+# What the person set on a chat: archived, moved to top level, its permission mode, and whether Remote Control may
+# connect it. Set in the open account; every other account mirrors it, so the next sign-in shows each chat as it was.
+REMOTE_CHOICE = ("remoteControlUserEnabled", "remoteControlAutoEligible")
+MIRRORED = ("isArchived", "lineageDetached", "lineageDetachedBy", "permissionMode", "bypassChosenInApp", "autoChosenInApp",
+            *REMOTE_CHOICE)
 ARCHIVE_INDEX = "archived-sessions.idx"  # Claude's archive index beside the chats, equal to their isArchived flags.
 REOPEN_WAIT = 30 * 60  # How long a reopen waits for running Code turns before asking the user to reopen instead.
 QUIT_WAIT = 2 * 60  # How long Claude gets to quit after being asked.
@@ -212,8 +214,8 @@ def chat_folders(profiles, logins, latest):
 
 def changed_chats(last, stamps):
     """Names of the chats whose file changed in any folder since the last pass, which left all folders agreeing. None
-    means look at every chat: there was no such pass, or another account is open now."""
-    if not last or last["open"] != stamps["open"] or last["files"].keys() != stamps["files"].keys():
+    means look at every chat: there was no such pass, it mirrored other settings, or another account is open now."""
+    if not last or last["open"] != stamps["open"] or last.get("mirrored") != stamps["mirrored"] or last["files"].keys() != stamps["files"].keys():
         return None
     if not all(isinstance(files, dict) for files in last["files"].values()):
         return None  # Written before stamps were kept by name.
@@ -224,7 +226,7 @@ def changed_chats(last, stamps):
 def plan(folders, state, own=()):
     """Work out the writes: (actions, seen, stamps, filled). actions is None when nothing changed since last time. The
     chats named in own keep what was set on them in their own account."""
-    stamps = {"open": sorted(k for k, f in folders.items() if f[2]),
+    stamps = {"open": sorted(k for k, f in folders.items() if f[2]), "mirrored": list(MIRRORED),
               "files": {k: {p.name: stamp(p) for p in f[0].glob("local_*.json")} for k, f in folders.items()}}
     last = state.get("stamps")
     if stamps == last:
@@ -625,16 +627,18 @@ def scope_filings(row):
     return result
 
 
+def remote_on(row):
+    """Whether this chat has been on Remote Control in this account and was not turned off or archived since."""
+    return bool(row.get("bridgeSessionIds")) and row.get("remoteControlUserEnabled") is not False and not row.get("isArchived")
+
+
 def remote_addresses(ref, now, then):
     """Where Remote Control reaches this chat, before and after the switch; None if it has no address in either account.
     Desktop keeps one claude.ai session per account in that account's copy of the chat (bridgeSessionIds, oldest first), so
     a switch moves the chat to a new address here. Addresses it had here before stay listed, offline, under the name they
     had then: stale rows with the chat's own name. A chat whose Remote Control is off, or that is archived, has no address."""
-    def live(row):
-        ids = (row or {}).get("bridgeSessionIds") or []
-        return ids, bool(ids) and row.get("remoteControlUserEnabled") is not False and not row.get("isArchived")
-    here, on = live(now)
-    there, was_on = live(then)
+    here, on = now.get("bridgeSessionIds") or [], remote_on(now)
+    there, was_on = (then or {}).get("bridgeSessionIds") or [], remote_on(then or {})
     if not (here or was_on):
         return None
     return {"ref": ref, "title": now.get("title"), "old": there[-1] if was_on else None,
@@ -1056,6 +1060,7 @@ class Desktop:
 
 
 class Mac(Desktop):
+    QUIT_TIP = ' If Claude asks, press "Quit anyway": its work carries on after the switch.'
     APP = "/Applications/Claude.app"
     UPDATER = "com.anthropic.claudefordesktop.ShipIt"
     SUPPORT = Path.home() / "Library/Application Support"
@@ -1164,6 +1169,14 @@ class Mac(Desktop):
         except BlockingIOError:
             return False
 
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)  # Signal 0 only asks whether the process exists.
+        except (ProcessLookupError, PermissionError):  # Ended, or its number now belongs to someone else's process.
+            return False
+        return True
+
     def notify(self, message):
         subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Claude chats"'])
 
@@ -1190,6 +1203,7 @@ class Mac(Desktop):
 
 
 class Windows(Desktop):
+    QUIT_TIP = ""  # Windows' request to close does not make Claude ask.
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
         r"\\WindowsApps\\Claude_[^\\]+\\app\\claude\.exe$|\\AnthropicClaude\\(?:app-[^\\]+\\)?claude\.exe$", re.I)
@@ -1355,6 +1369,16 @@ class Windows(Desktop):
         finally:
             k.CloseHandle(snapshot)
         return found, unreadable
+
+    def alive(self, pid):
+        *_, k, _ = self.win32()
+        process = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not process:
+            return False
+        try:
+            return k.WaitForSingleObject(process, 0) != 0  # 0: it has ended.
+        finally:
+            k.CloseHandle(process)
 
     def notify(self, message):
         """A message box from a separate process, so this pass does not wait for it."""
