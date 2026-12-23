@@ -919,8 +919,12 @@ def sync_pass(system, state_dir, apply, may_reopen, request, sidebar):
     profiles = system.profiles()
     upgrade(state, profiles)
     sign_ins, busy = read_log(system.logs())
-    pairs, opened = [s[1:] for s in sign_ins], sign_ins[-1][0] if sign_ins else ""
     current = {p.account for p in profiles if p.running}
+    # An account added beside the open one signs in later than it, and is then closed again: not a switch.
+    closed = {p.account for p in system.data_folders() if p.added and not p.running} - current
+    while current and sign_ins and sign_ins[-1][1] in closed:
+        sign_ins.pop()
+    pairs, opened = [s[1:] for s in sign_ins], sign_ins[-1][0] if sign_ins else ""
     if None in current:
         raise Unsure("Claude is running, but its config does not name the open account")
     for account, org in pairs:

@@ -267,11 +267,13 @@ def continue_after_limit(leaving, target):
 
 def bring_chats(system, state_dir, source, target, working, say):
     """With Claude closed, bring the target's chat list up to date. After a restart Claude opens on Main by itself, so the
-    account opened by the last switch can hold newer chats than the one just on screen; its list comes over first.
-    working: the chats that closing Claude cut off."""
+    account opened by the last switch (before any switch, Main) can hold newer chats than the one just on screen; its
+    list comes over first. working: the chats that closing Claude cut off."""
     state_file = state_dir / "state.json"
     state = sync.read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
-    last = next((p for p in system.data_folders() if str(p.root) == state.get("switched_to")), None)
+    profiles = system.data_folders()
+    last = next((p for p in profiles if str(p.root) == state.get("switched_to")),
+                next((p for p in profiles if not p.added), None))
     stops = [p for p in (last, source, target) if p and signed_in(p)]
     # A refresh, or an account not copied before: look in every account, not only in these.
     recent = stops[-2:]
