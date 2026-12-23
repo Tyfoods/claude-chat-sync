@@ -272,8 +272,8 @@ def bring_chats(system, state_dir, source, target, working, say):
     last = next((p for p in system.data_folders() if str(p.root) == state.get("switched_to")), None)
     stops = [p for p in (last, source, target) if p and signed_in(p)]
     # A refresh, or an account not copied before: look in every account, not only in these.
-    everywhere = signed_in(target) and (len({p.root for p in stops[-2:]}) == 1
-                                        or not {str(chat_list(p)) for p in stops[-2:]} <= set(state["seen"]))
+    recent = stops[-2:]
+    everywhere = len({p.root for p in recent}) == 1 or not {str(chat_list(p)) for p in recent} <= set(state["seen"])
     say("Copying your chats. The first time takes longer…" if everywhere else "Bringing your chats over…")
     for profile in stops:
         chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -282,8 +282,7 @@ def bring_chats(system, state_dir, source, target, working, say):
     for leaving, following in zip(stops, stops[1:]):
         if leaving.root != following.root:
             carry_chats(state, leaving, following)
-    if stops:
-        state["switched_to"] = str(stops[-1].root)
+    state["switched_to"] = str(target.root)
     sync.save(state_file, state)
     if everywhere:
         sync.run(system, state_dir, True, False, sidebar=False)
@@ -327,27 +326,30 @@ def add(system, name):
     return find(system, name)
 
 
-def sign_in_and_fill(system, state_dir, target, say):
-    """Open an account that has no sign-in yet, wait for the person to sign in, then reopen it with their chats."""
-    source = newest(system)
-    switch(system, state_dir, target, source, say)
-    say(f"Sign in to {account_name(target)} in the Claude window that just opened. " + system.SIGN_IN_TIP
-        + " Your chats come over by themselves after that; Claude closes and reopens once.")
+def sign_in(system, target, say):
+    """Open an account that has no sign-in yet beside the Claude that is open, wait for the person to sign in, and close
+    it again. The chats come over at the first switch."""
+    name = account_name(target)
+    system.open(target)
+    say(f"Sign in to {name} in the new Claude window. " + system.SIGN_IN_TIP
+        + " Your other Claude keeps working. The new window closes by itself once you are signed in.")
     deadline = time.monotonic() + SIGN_IN_WAIT
-    while not signed_in(target := find(system, account_name(target))):
+    while not signed_in(target := find(system, name)):
         if time.monotonic() > deadline:
-            raise sync.Unsure("Still not signed in. Sign in whenever you like, then use Refresh chats here.")
+            raise sync.Unsure(f"Still not signed in to {name}. Press Sign in to try again.")
         time.sleep(2)
     time.sleep(5)  # Claude writes its first settings for the account right after the sign-in.
-    switch(system, state_dir, find(system, account_name(target)), source, say)
+    if not system.quit(find(system, name)):
+        raise sync.Unsure(f"You are signed in to {name}. Close its window yourself.")
+    say(f"{name} is ready. Press Switch when you want to move to it.")
 
 
 def go(system, state_dir, name, say):
     target = find(system, name)
-    if signed_in(target):
-        switch(system, state_dir, target, newest(system), say)
-    else:
-        sign_in_and_fill(system, state_dir, target, say)
+    if not signed_in(target):
+        sign_in(system, target, say)
+        return
+    switch(system, state_dir, target, newest(system), say)
     say(f"Claude is open on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
         "within a few minutes. If one does not, open it and type: continue")
 
@@ -524,7 +526,7 @@ def main():
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--list", action="store_true", help="show each account and its usage")
     choice.add_argument("--switch", metavar="NAME", help="switch to this account")
-    choice.add_argument("--add", metavar="NAME", help="add an account, open it to sign in, and bring your chats over")
+    choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
     choice.add_argument("--try", dest="try_out", action="store_true",
                         help="check with two throwaway accounts that switching works here; your own Claude stays open")
     args = parser.parse_args()

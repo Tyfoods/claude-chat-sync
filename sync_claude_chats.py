@@ -1054,6 +1054,10 @@ def main():
 
 
 class Desktop:
+    # A browser sign-in hands its result to the Claude the system picks, not to the window that asked.
+    SIGN_IN_TIP = ("Use your email address and type the code from the email into that window. Do not use the link in the "
+                   "email, or Google, Apple or a company sign-in: those could land on your other Claude instead.")
+
     def profiles(self):
         """The data folders that hold Code chats."""
         return [p for p in self.data_folders() if (p.root / "claude-code-sessions").is_dir()]
@@ -1065,7 +1069,6 @@ class Mac(Desktop):
     UPDATER = "com.anthropic.claudefordesktop.ShipIt"
     SUPPORT = Path.home() / "Library/Application Support"
     state_dir = SUPPORT / "Claude Chat Index"
-    SIGN_IN_TIP = "Any way of signing in works."
     only = logs_override = None  # only: look at just these data folders.
 
     @staticmethod
@@ -1207,9 +1210,6 @@ class Windows(Desktop):
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
         r"\\WindowsApps\\Claude_[^\\]+\\app\\claude\.exe$|\\AnthropicClaude\\(?:app-[^\\]+\\)?claude\.exe$", re.I)
-    # A browser sign-in hands its result to Claude's usual data folder, whichever window asked.
-    SIGN_IN_TIP = ("Use your email address, and if a browser page opens, choose to sign in with a code there and type the "
-                   "code into Claude. Google, Apple and company sign-ins would land on Main instead.")
     only = logs_override = None  # only: look at just these data folders.
 
     def __init__(self):
