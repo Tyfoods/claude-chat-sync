@@ -1225,7 +1225,7 @@ class Windows(Desktop):
             elif not (pid in named and self.added(named[pid])):
                 unplaced.append(pid)  # On one of Claude's own folders, but Windows did not say which.
         protect = unplaced or (unreadable and not mains)  # Then every one of Claude's own folders may be open.
-        if len(unplaced) == 1 == len(usual):
+        if len(unplaced) == 1 == len(usual) and usual[0] not in pids:  # Else it is a helper outliving its Claude.
             pids[usual[0]] = unplaced[0]
         result = []
         for root in roots:
