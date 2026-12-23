@@ -46,6 +46,7 @@ MIRRORED = ("isArchived", "lineageDetached", "lineageDetachedBy", "permissionMod
 ARCHIVE_INDEX = "archived-sessions.idx"  # Claude's archive index beside the chats, equal to their isArchived flags.
 REOPEN_WAIT = 30 * 60  # How long a reopen waits for running Code turns before asking the user to reopen instead.
 QUIT_WAIT = 2 * 60  # How long Claude gets to quit after being asked.
+ASK_AGAIN = 20  # Windows: seconds between asking. While Claude is still starting, it may have no window to ask yet.
 LOCK_WAIT = 15 * 60  # How long a run waits for another run publishing the sidebar plan.
 SIDEBAR_NOTICE = "Then run /claude-sync-sidebar in a Claude Code chat in Desktop."
 REOPEN_NOTICE = "Your chats were copied. Quit and reopen Claude to see them. " + SIDEBAR_NOTICE
@@ -219,8 +220,9 @@ def changed_chats(last, stamps):
             if files.get(name) != last["files"][key].get(name)}
 
 
-def plan(folders, state):
-    """Work out the writes: (actions, seen, stamps, filled). actions is None when nothing changed since last time."""
+def plan(folders, state, own=()):
+    """Work out the writes: (actions, seen, stamps, filled). actions is None when nothing changed since last time. The
+    chats named in own keep what was set on them in their own account."""
     stamps = {"open": sorted(k for k, f in folders.items() if f[2]),
               "files": {k: {p.name: stamp(p) for p in f[0].glob("local_*.json")} for k, f in folders.items()}}
     last = state.get("stamps")
@@ -257,7 +259,7 @@ def plan(folders, state):
             if old is None and name in known:
                 continue  # Removed from this account by the user.
             newer = old is None or (not is_open and revision(old) < revision(source))
-            want = mirrored(authority[name]) if not is_open and name in authority else None
+            want = mirrored(authority[name]) if not is_open and name in authority and name not in own else None
             if not newer and (want is None or mirrored(old) == want):
                 continue  # The open account's own entries are left to Claude.
             row = dict(old or {})
@@ -894,17 +896,18 @@ def write(actions):
     return skipped
 
 
-def run(system, state_dir, apply, may_reopen, request=None):
+def run(system, state_dir, apply, may_reopen, request=None, sidebar=True):
+    """One pass. sidebar=False leaves Claude's sidebar storage unread, so no group names are planned."""
     global READ_SCRATCH
     with private_scratch() as scratch:
         READ_SCRATCH = scratch
         try:
-            return sync_pass(system, state_dir, apply, may_reopen, request)
+            return sync_pass(system, state_dir, apply, may_reopen, request, sidebar)
         finally:
             READ_SCRATCH = None
 
 
-def sync_pass(system, state_dir, apply, may_reopen, request):
+def sync_pass(system, state_dir, apply, may_reopen, request, sidebar):
     state_file = state_dir / "state.json"
     state = read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
     before = json.dumps(state, sort_keys=True)
@@ -925,7 +928,7 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
 
     folders = chat_folders(profiles, state["logins"], latest)
     sidebar_counts = publish_sidebar_plan(profiles, folders, state, state_dir, request,
-                                          previous_login(pairs, latest), opened)
+                                          previous_login(pairs, latest), opened) if sidebar else {}
     if request is not None:
         return f"DRY RUN {sidebar_counts}"  # A requested plan reads no chat contents beyond its own.
     actions, seen, stamps, filled = plan(folders, state)
@@ -1013,7 +1016,10 @@ def main():
     parser.add_argument("--logs", type=Path, help="folder holding Claude's main.log")
     parser.add_argument("--state-dir", type=Path, default=system.state_dir)
     parser.add_argument("--sidebar-request", help="fresh caller nonce for verifying this plan publication (plan mode only)")
+    parser.add_argument("--notice", help=argparse.SUPPRESS)  # Windows: the separate process notify() starts.
     args = parser.parse_args()
+    if args.notice:
+        return system.show_notice(args.notice)
     if args.sidebar_request and (args.apply or not re.fullmatch(r"[0-9a-f]{32}", args.sidebar_request)):
         parser.error("--sidebar-request requires plan mode and a fresh UUID hex nonce")
     system.only, system.logs_override = [args.root] if args.root else None, args.logs
@@ -1346,38 +1352,49 @@ class Windows(Desktop):
 
     def notify(self, message):
         """A message box from a separate process, so this pass does not wait for it."""
-        code = f"import ctypes; ctypes.windll.user32.MessageBoxW(0, {message!r}, 'Claude chats', 0x40040)"
-        subprocess.Popen([sys.executable, "-I", "-c", code], creationflags=0x8)  # DETACHED_PROCESS
+        subprocess.Popen([sys.executable, "-I", __file__, "--notice", message])
+
+    def show_notice(self, message):
+        *_, u = self.win32()
+        u.MessageBoxW(None, message, "Claude chats", 0x40040)  # An information box, in front.
 
     def quit(self, profile):
         """Ask Claude to quit the way Windows does when an installer needs an app closed (ENDSESSION_CLOSEAPP). Claude
         answers it with its own orderly quit; nothing is killed. False if it stayed open."""
-        ctypes, wintypes, k, u = self.win32()
+        ctypes, _, k, u = self.win32()
         if profile.pid is None:
             return False
-        windows = []
+        process = k.OpenProcess(0x00100000, False, profile.pid)  # SYNCHRONIZE
+        if not process:
+            return True  # It has already quit.
+        try:
+            done, deadline = ctypes.c_size_t(), time.monotonic() + QUIT_WAIT
+            while time.monotonic() < deadline:
+                windows = self.windows(profile.pid)
+                for message, wparam in ((0x11, 0), (0x16, 1)):  # WM_QUERYENDSESSION, then WM_ENDSESSION
+                    for hwnd in windows:  # Sent with a timeout, so a busy window cannot stall this pass.
+                        u.SendMessageTimeoutW(hwnd, message, wparam, 0x1, 0x2, 5000, ctypes.byref(done))
+                if k.WaitForSingleObject(process, ASK_AGAIN * 1000) == 0:
+                    return True
+            return False
+        finally:
+            k.CloseHandle(process)
+
+    def windows(self, pid):
+        """This process's top-level windows."""
+        ctypes, wintypes, _, u = self.win32()
+        found = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def collect(hwnd, _):
             owner = wintypes.DWORD()
             u.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value == profile.pid:
-                windows.append(hwnd)
+            if owner.value == pid:
+                found.append(hwnd)
             return True
 
         u.EnumWindows(collect, 0)
-        process = k.OpenProcess(0x00100000, False, profile.pid)  # SYNCHRONIZE
-        if not process:
-            return True  # It has already quit.
-        try:
-            # Sent with a timeout, so a busy window cannot stall this pass.
-            done = ctypes.c_size_t()
-            for message, wparam in ((0x11, 0), (0x16, 1)):  # WM_QUERYENDSESSION, then WM_ENDSESSION
-                for hwnd in windows:
-                    u.SendMessageTimeoutW(hwnd, message, wparam, 0x1, 0x2, 5000, ctypes.byref(done))
-            return k.WaitForSingleObject(process, QUIT_WAIT * 1000) == 0
-        finally:
-            k.CloseHandle(process)
+        return found
 
     def open(self, profile):
         option = f'--user-data-dir={profile.root}'
@@ -1391,10 +1408,8 @@ class Windows(Desktop):
             app_id = families[0] + "!Claude"  # Claude is closed, so its path is unknown; this is the Store app's id.
         else:
             app_id = None
-        if app_id and profile.added:
-            self.activate(app_id, f'"{option}"')
-        elif app_id:
-            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
+        if app_id:
+            self.activate(app_id, f'"{option}"' if profile.added else None)
         else:
             exe = Path(profile.exe) if profile.exe else self.local / "AnthropicClaude" / "claude.exe"
             stub = exe.parent.parent / "claude.exe"  # The launcher above app-<version>

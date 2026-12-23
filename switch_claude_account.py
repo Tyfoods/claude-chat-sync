@@ -5,8 +5,9 @@ Each account gets its own Claude data folder, opened with Claude's --user-data-d
 sign in to each one once, in Claude's own window. A switch asks Claude to quit the normal way, brings the other account's
 chat list up to date (sync_claude_chats.py does the copying), and opens Claude on that account's folder.
 
-It never reads, copies or stores a sign-in, uses the network, needs administrator rights, starts by itself, or
-force-closes Claude. Usage comes from what Claude has already written on this computer: its plan-usage-history.json, and
+It never uses, copies or stores a sign-in, uses the network, needs administrator rights, starts by itself, or
+force-closes Claude. It reads which account a folder belongs to from Claude's config.json, where Claude also keeps its
+sign-in, encrypted; it takes only the two ids. Usage comes from what Claude has already written on this computer: its plan-usage-history.json, and
 the usage-limit stops in your chats.
 
 Run it with no arguments for the window, or with --list, --switch NAME or --add NAME. --try checks on this computer, with
@@ -176,32 +177,42 @@ def no_other_copy(system, state_dir, say):
         yield
 
 
-def carry_chats(state_dir, leaving, target):
-    """Bring one account's closed chat list up to date from the list that was just on screen."""
-    state_file = state_dir / "state.json"
-    state = sync.read(state_file)
+def written(profile):
+    return {path.name: path.stat().st_mtime_ns for path in chat_list(profile).glob("local_*.json")}
+
+
+def carry_chats(state, leaving, target):
+    """Bring one account's closed chat list up to date from another's. What is set on a chat, such as archived, comes from
+    the account where Claude wrote it last."""
     folders = {str(chat_list(p)): (chat_list(p), p, p is leaving, p is leaving) for p in (leaving, target)}
-    actions, seen, _, _ = sync.plan(folders, {**state, "stamps": None})
+    theirs, ours = written(leaving), written(target)
+    own = {name for name in theirs.keys() & ours.keys() if ours[name] > theirs[name]}
+    actions, state["seen"], _, _ = sync.plan(folders, {**state, "stamps": None}, own)
     sync.write(actions)
-    state["seen"] = seen
     state.pop("stamps", None)  # The next full pass looks at every account again.
-    sync.save(state_file, state)
 
 
-def copy_everything(system, state_dir):
-    """One full pass; False if it could not tell which account is open, as when Claude shows its sign-in page. Any reopen
-    it finds due is dropped: the switch opens Claude itself."""
-    try:
-        sync.run(system, state_dir, True, False)
-    except sync.Unsure:
-        if not any(p.running for p in system.data_folders()):
-            raise  # Claude is closed, so this is a different problem.
-        return False
+def bring_chats(system, state_dir, source, target, say):
+    """With Claude closed, bring the target's chat list up to date. After a restart Claude opens on Main by itself, so the
+    account opened by the last switch can hold newer chats than the one just on screen; its list comes over first."""
     state_file = state_dir / "state.json"
-    state = sync.read(state_file)
-    if state.pop("reopen", None):
-        sync.save(state_file, state)
-    return True
+    state = sync.read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
+    last = next((p for p in system.data_folders() if str(p.root) == state.get("switched_to")), None)
+    stops = [p for p in (last, source, target) if p and signed_in(p)]
+    # A refresh, or an account not copied before: look in every account, not only in these.
+    everywhere = signed_in(target) and (len({p.root for p in stops[-2:]}) == 1
+                                        or not {str(chat_list(p)) for p in stops[-2:]} <= set(state["seen"]))
+    say("Copying your chats. The first time takes longer…" if everywhere else "Bringing your chats over…")
+    for profile in stops:
+        chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+    for leaving, following in zip(stops, stops[1:]):
+        if leaving.root != following.root:
+            carry_chats(state, leaving, following)
+    if stops:
+        state["switched_to"] = str(stops[-1].root)
+    sync.save(state_file, state)
+    if everywhere:
+        sync.run(system, state_dir, True, False, sidebar=False)
 
 
 def newest(system):
@@ -210,28 +221,15 @@ def newest(system):
 
 
 def switch(system, state_dir, target, source, say):
-    """Close Claude, bring the target's chats up to date from the source account's list, and open Claude on it."""
-    carry = signed_in(target) and source is not None and source.root != target.root
+    """Close Claude, bring the target's chats up to date, and open Claude on it. source: the account just on screen."""
     with no_other_copy(system, state_dir, say):
-        copied = True
-        if signed_in(target):
-            chat_list(target).mkdir(mode=0o700, parents=True, exist_ok=True)
-            state_file = state_dir / "state.json"
-            known = sync.read(state_file)["seen"] if state_file.exists() else {}
-            if not carry or not {str(chat_list(source)), str(chat_list(target))} <= set(known):
-                say("Copying your chats. The first time takes longer…")
-                copied = copy_everything(system, state_dir)
         for profile in system.data_folders():
             if profile.running:
                 say(f"Closing Claude on {account_name(profile)}…")
                 if not system.quit(profile):
                     raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
         try:
-            if not copied:
-                copy_everything(system, state_dir)
-            if carry:
-                say("Bringing your chats over…")
-                carry_chats(state_dir, source, target)
+            bring_chats(system, state_dir, source, target, say)
         except Exception:
             system.open(source or target)  # Never leave the person with Claude closed.
             raise
@@ -338,8 +336,8 @@ def try_out(system, say):
             if profile.running and profile.pid:
                 system.quit(profile)
         system.only = None
-        time.sleep(5)  # Claude's helper processes let go of the folder a moment after it quits.
-        shutil.rmtree(base)
+    time.sleep(5)  # Claude's helper processes let go of the folder a moment after it quits.
+    shutil.rmtree(base)  # After a failure it stays for a look, until the next tryout.
     if {p.root: p.pid for p in system.data_folders() if p.running} != own:
         raise sync.Unsure("Your own Claude did not stay open as it was.")
     say("PASSED. Switching works on this computer. The throwaway accounts are deleted.")
