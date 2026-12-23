@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Switch Claude Desktop to another of your own accounts, with the same Code chats.
+
+Each account gets its own Claude data folder, opened with Claude's --user-data-dir option, so each stays signed in. You
+sign in to each one once, in Claude's own window. A switch asks Claude to quit the normal way, brings the other account's
+chat list up to date (sync_claude_chats.py does the copying), and opens Claude on that account's folder.
+
+It never reads, copies or stores a sign-in, uses the network, needs administrator rights, starts by itself, or
+force-closes Claude. Usage comes from what Claude has already written on this computer: its plan-usage-history.json, and
+the usage-limit stops in your chats.
+
+Run it with no arguments for the window, or with --list, --switch NAME or --add NAME.
+"""
+import argparse
+import calendar
+import json
+import queue
+import re
+import sys
+import threading
+import time
+from bisect import bisect_right
+from collections import namedtuple
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync_claude_chats as sync  # noqa: E402
+
+SETTINGS = "claude_desktop_config.json"
+LIMITS = "usage-limits.json"
+WEEK = 7 * 86400
+TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
+LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
+SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
+
+Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
+
+
+def account_name(profile):
+    return profile.root.name.removeprefix("Claude-").replace("-", " ") if profile.added else "Main"
+
+
+def folder_name(name):
+    folder = "-".join(name.split())
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", folder) or folder.lower() in ("main", "3p"):
+        raise sync.Unsure("Use letters, numbers and spaces for the name, up to 40, and not \"Main\".")
+    return folder
+
+
+def find(system, name):
+    for profile in system.data_folders():
+        if account_name(profile).lower() == " ".join(name.replace("-", " ").split()).lower():
+            return profile
+    raise sync.Unsure(f"There is no account named {name}.")
+
+
+def signed_in(profile):
+    return bool(profile.account and profile.org)
+
+
+def chat_list(profile):
+    return profile.root / "claude-code-sessions" / profile.account / profile.org
+
+
+def last_open(profiles, sign_ins):
+    """The account that is open, or was open last: its chat list is the newest."""
+    for profile in profiles:
+        if profile.running and signed_in(profile):
+            return profile
+    latest = sign_ins[-1][1:] if sign_ins else None
+    return next((p for p in profiles if signed_in(p) and (p.account, p.org) == latest), None)
+
+
+# Usage ---------------------------------------------------------------------------------------------------------------
+
+def recent_turns(profile, since):
+    """(time, reset time or None) for each recent answer in this account's chats; a reset time marks a refusal."""
+    for path in chat_list(profile).glob("local_*.json"):
+        chat = sync.read(path)
+        if (chat.get("lastActivityAt") or 0) / 1000 < since or not (chat.get("cliSessionId") and chat.get("cwd")):
+            continue
+        project = re.sub(r"[^A-Za-z0-9]", "-", chat["cwd"])
+        transcript = Path.home() / ".claude" / "projects" / project / (chat["cliSessionId"] + ".jsonl")
+        if not transcript.is_file():
+            continue  # The chat ran on another computer, or has not started.
+        with sync.open_source(transcript) as source:
+            source.seek(max(0, transcript.stat().st_size - TAIL))
+            lines = source.read().split(b"\n")[1:]
+        for line in lines:
+            if b'"type":"assistant"' not in line:
+                continue
+            try:
+                turn = json.loads(line)
+            except ValueError:
+                continue  # Claude is still writing this line.
+            at = calendar.timegm(time.strptime(turn["timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
+            if turn.get("error") == "rate_limit":
+                limit = (turn.get("apiErrorParams") or {}).get("rate_limit_info") or turn.get("quotaLimits") or {}
+                if limit.get("resetsAt"):
+                    yield at, limit["resetsAt"]
+            elif not turn.get("isApiErrorMessage"):
+                yield at, None
+
+
+def read_usage(system, state_dir):
+    """{account: Usage}. An account is out if its latest answer was a usage-limit stop that has not reset yet."""
+    now, profiles = time.time(), system.data_folders()
+    sign_ins, _ = sync.read_log(system.logs())
+    starts = [time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S")) for at, *_ in sign_ins if at]
+    accounts = [account for at, account, _ in sign_ins if at]
+    saved = state_dir / LIMITS
+    limits = {account: tuple(row) for account, row in sync.read(saved).items()} if saved.exists() else {}
+    answered = {}
+    source = last_open(profiles, sign_ins)
+    for at, resets in recent_turns(source, now - WEEK) if source else ():
+        index = bisect_right(starts, at) - 1
+        if index < 0:
+            continue  # Before the oldest sign-in still in Claude's log.
+        account = accounts[index]
+        if resets is None:
+            answered[account] = max(at, answered.get(account, 0))
+        elif at > limits.get(account, (0, 0))[0]:
+            limits[account] = (at, resets)
+    limits = {a: row for a, row in limits.items() if row[1] > now and row[0] > answered.get(a, 0)}
+    sync.save(saved, limits)
+
+    percent = {}
+    for profile in profiles:
+        history = profile.root / "plan-usage-history.json"
+        for sample in sync.read(history).get("samples", []) if history.exists() else ():
+            seen, week = sample["t"] / 1000, sample["u"].get("sd")
+            if week is not None and seen > max(now - WEEK, percent.get(sample.get("org"), (0, 0))[0]):
+                percent[sample.get("org")] = (seen, week)
+    return {p.account: Usage(limits.get(p.account, (0, None))[1], *reversed(percent.get(p.org, (None, None))))
+            for p in profiles if p.account}
+
+
+def clock(at):
+    """5:20 PM today, or Fri 3:00 PM."""
+    then = time.localtime(at)
+    text = time.strftime("%I:%M %p", then).lstrip("0")
+    return text if time.strftime("%x", then) == time.strftime("%x") else time.strftime("%a ", then) + text
+
+
+def status(profile, usage):
+    if not profile.account:
+        return "Not signed in yet"
+    use = usage.get(profile.account, Usage(None, None, None))
+    text = f"Out of usage until {clock(use.out_until)}" if use.out_until else "No usage limit seen"
+    if profile.running:
+        text = "Open now. " + text if use.out_until else "Open now"
+    if use.percent is not None:
+        text += f"  ·  {use.percent:g}% of the week used at {clock(use.seen)}"
+    return text
+
+
+# Switching -----------------------------------------------------------------------------------------------------------
+
+@contextmanager
+def no_other_copy(system, state_dir, say):
+    """Hold both locks of sync_claude_chats.py, so a scheduled copy cannot run during a switch."""
+    with (state_dir / "sync.lock").open("a+b") as copy, (state_dir / "sidebar-plan.lock").open("a+b") as plan:
+        deadline = time.monotonic() + LOCK_WAIT
+        for lock in (copy, plan):
+            while not system.lock(lock):
+                say("Waiting for a chat copy to finish…")
+                if time.monotonic() > deadline:
+                    raise sync.Unsure("Another chat copy is still running. Try again in a few minutes.")
+                time.sleep(0.5)
+        yield
+
+
+def carry_chats(state_dir, leaving, target):
+    """Bring one account's closed chat list up to date from the list that was just on screen."""
+    state_file = state_dir / "state.json"
+    state = sync.read(state_file)
+    folders = {str(chat_list(p)): (chat_list(p), p, p is leaving, p is leaving) for p in (leaving, target)}
+    actions, seen, _, _ = sync.plan(folders, {**state, "stamps": None})
+    sync.write(actions)
+    state["seen"] = seen
+    state.pop("stamps", None)  # The next full pass looks at every account again.
+    sync.save(state_file, state)
+
+
+def copy_everything(system, state_dir):
+    """One full pass; False if it could not tell which account is open, as when Claude shows its sign-in page. Any reopen
+    it finds due is dropped: the switch opens Claude itself."""
+    try:
+        sync.run(system, state_dir, True, False)
+    except sync.Unsure:
+        if not any(p.running for p in system.data_folders()):
+            raise  # Claude is closed, so this is a different problem.
+        return False
+    state_file = state_dir / "state.json"
+    state = sync.read(state_file)
+    if state.pop("reopen", None):
+        sync.save(state_file, state)
+    return True
+
+
+def newest(system):
+    """The account whose chat list is the newest, or None."""
+    return last_open(system.data_folders(), sync.read_log(system.logs())[0])
+
+
+def switch(system, state_dir, target, source, say):
+    """Close Claude, bring the target's chats up to date from the source account's list, and open Claude on it."""
+    carry = signed_in(target) and source is not None and source.root != target.root
+    with no_other_copy(system, state_dir, say):
+        copied = True
+        if signed_in(target):
+            chat_list(target).mkdir(mode=0o700, parents=True, exist_ok=True)
+            state_file = state_dir / "state.json"
+            known = sync.read(state_file)["seen"] if state_file.exists() else {}
+            if not carry or not {str(chat_list(source)), str(chat_list(target))} <= set(known):
+                say("Copying your chats. The first time takes longer…")
+                copied = copy_everything(system, state_dir)
+        for profile in system.data_folders():
+            if profile.running:
+                say(f"Closing Claude on {account_name(profile)}…")
+                if not system.quit(profile):
+                    raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
+        try:
+            if not copied:
+                copy_everything(system, state_dir)
+            if carry:
+                say("Bringing your chats over…")
+                carry_chats(state_dir, source, target)
+        except Exception:
+            system.open(source or target)  # Never leave the person with Claude closed.
+            raise
+        say(f"Opening Claude on {account_name(target)}…")
+        system.open(target)
+
+
+def add(system, name):
+    """Make the data folder for another account, with your app settings but no sign-in."""
+    root = system.new_folder(folder_name(name))
+    if not root.exists():
+        root.mkdir(mode=0o700, parents=True)
+        main = next((p.root for p in system.data_folders() if not p.added and (p.root / SETTINGS).exists()), None)
+        if main:
+            settings = sync.read(main / SETTINGS)
+            # Skipping permission prompts is a safety choice, so Claude asks for it again in the new folder.
+            settings["preferences"] = {k: v for k, v in settings.get("preferences", {}).items()
+                                       if not k.startswith("bypassPermissions")}
+            sync.save(root / SETTINGS, settings, new=True)
+    return find(system, name)
+
+
+def sign_in_and_fill(system, state_dir, target, say):
+    """Open an account that has no sign-in yet, wait for the person to sign in, then reopen it with their chats."""
+    source = newest(system)
+    switch(system, state_dir, target, source, say)
+    say(f"Sign in to {account_name(target)} in the Claude window that just opened. " + system.SIGN_IN_TIP
+        + " Your chats come over by themselves after that; Claude closes and reopens once.")
+    deadline = time.monotonic() + SIGN_IN_WAIT
+    while not signed_in(target := find(system, account_name(target))):
+        if time.monotonic() > deadline:
+            raise sync.Unsure("Still not signed in. Sign in whenever you like, then use Refresh chats here.")
+        time.sleep(2)
+    time.sleep(5)  # Claude writes its first settings for the account right after the sign-in.
+    switch(system, state_dir, find(system, account_name(target)), source, say)
+
+
+def go(system, state_dir, name, say):
+    target = find(system, name)
+    if signed_in(target):
+        switch(system, state_dir, target, newest(system), say)
+    else:
+        sign_in_and_fill(system, state_dir, target, say)
+    say(f"Claude is open on {name}. To carry on in a chat that stopped, open it and type: continue")
+
+
+# Window --------------------------------------------------------------------------------------------------------------
+
+class Window:
+    def __init__(self, system, state_dir):
+        import tkinter
+        from tkinter import messagebox, simpledialog, ttk
+        self.system, self.state_dir, self.ttk = system, state_dir, ttk
+        self.messagebox, self.simpledialog = messagebox, simpledialog
+        self.done, self.working, self.usage = queue.Queue(), False, {}
+        self.top = tkinter.Tk()
+        self.top.title("Switch Claude Account")
+        self.top.resizable(False, False)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        page = ttk.Frame(self.top, padding=20)
+        page.grid()
+        ttk.Label(page, text="Switching closes Claude and opens it on the other account, with the same Code chats.",
+                  wraplength=460).grid(sticky="w", pady=(0, 14))
+        self.rows = ttk.Frame(page)
+        self.rows.grid(sticky="ew")
+        self.rows.columnconfigure(0, weight=1, minsize=360)
+        self.add_button = ttk.Button(page, text="Add account…", command=self.add)
+        self.add_button.grid(sticky="w", pady=(14, 0))
+        self.note = tkinter.StringVar(value="Checking usage…")
+        ttk.Label(page, textvariable=self.note, wraplength=460).grid(sticky="w", pady=(14, 0))
+        self.draw()
+        self.work(self.check_usage)
+        self.top.after(100, self.poll)
+
+    def draw(self):
+        for child in self.rows.winfo_children():
+            child.destroy()
+        state = "disabled" if self.working else "normal"
+        for index, profile in enumerate(self.system.data_folders()):
+            name = account_name(profile)
+            text = self.ttk.Frame(self.rows)
+            text.grid(row=index, column=0, sticky="w", pady=6)
+            self.ttk.Label(text, text=name, font=("TkDefaultFont", 14, "bold")).grid(sticky="w")
+            self.ttk.Label(text, text=status(profile, self.usage)).grid(sticky="w")
+            label = "Sign in" if not profile.account else "Refresh chats" if profile.running else "Switch"
+            self.ttk.Button(self.rows, text=label, width=14, state=state, command=lambda n=name: self.go(n)).grid(
+                row=index, column=1, padx=(16, 0))
+        self.add_button.configure(state=state)
+
+    def work(self, job):
+        """Run a job off the window's thread; what it says comes back through the queue."""
+        def run():
+            try:
+                job(lambda text: self.done.put(("say", text)))
+            except sync.Unsure as e:
+                self.done.put(("say", str(e)))
+            except Exception as e:
+                self.done.put(("say", f"Something went wrong: {type(e).__name__}: {e}"))
+            finally:
+                self.done.put(("end", ""))
+        self.working = True
+        self.draw()
+        threading.Thread(target=run, daemon=True).start()
+
+    def poll(self):
+        while not self.done.empty():
+            kind, text = self.done.get()
+            if kind == "say":
+                self.note.set(text)
+            else:
+                self.working = False
+                self.draw()
+        self.top.after(100, self.poll)
+
+    def check_usage(self, say):
+        self.usage = read_usage(self.system, self.state_dir)
+        say("")
+
+    def go(self, name):
+        _, busy = sync.read_log(self.system.logs())
+        if busy and not self.messagebox.askokcancel(
+                "Switch Claude Account", "A chat is still working. Switching closes Claude and stops it. "
+                "Everything it has done so far is saved. Switch anyway?"):
+            return
+
+        def job(say):
+            self.check_usage(say)  # Before leaving: this is when the limit is freshest.
+            go(self.system, self.state_dir, name, say)
+        self.work(job)
+
+    def add(self):
+        name = self.simpledialog.askstring("Add account", "Name for this account, such as Work:", parent=self.top)
+        if not name:
+            return
+        try:
+            profile = add(self.system, name)
+        except sync.Unsure as e:
+            self.note.set(str(e))
+            return
+        self.go(account_name(profile))
+
+    def close(self):
+        if self.working:
+            self.note.set("Still switching. You can close this window when it is done.")
+        else:
+            self.top.destroy()
+
+
+def main():
+    system = sync.this_system()
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--list", action="store_true", help="show each account and its usage")
+    choice.add_argument("--switch", metavar="NAME", help="switch to this account")
+    choice.add_argument("--add", metavar="NAME", help="add an account, open it to sign in, and bring your chats over")
+    args = parser.parse_args()
+    state_dir = system.state_dir
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if args.list:
+            usage = read_usage(system, state_dir)
+            for profile in system.data_folders():
+                print(f"{account_name(profile)}: {status(profile, usage)}")
+        elif args.switch or args.add:
+            read_usage(system, state_dir)
+            go(system, state_dir, args.switch or account_name(add(system, args.add)), print)
+        else:
+            Window(system, state_dir).top.mainloop()
+    except sync.Unsure as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main()

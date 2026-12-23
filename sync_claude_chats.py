@@ -7,6 +7,7 @@ where Claude keeps its data and log, which account is open, and how Claude is qu
 Rules:
 - Every account and organization Claude has opened gets the newest copy of every chat.
 - In the open account's list, chats are only added, never overwritten.
+- Every other account mirrors what the person set on each chat in the open account: archived, top level, permission mode.
 - A chat removed from an account's list is not added back to it.
 - If the open account cannot be established, no chats are copied and the sidebar plan is unavailable.
 - Sidebar databases are only copied and read; the claude-sync-sidebar skill applies the plan through Desktop tools.
@@ -16,7 +17,6 @@ Rules:
   running, and never force-closes.
 """
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -27,24 +27,32 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import namedtuple
 from pathlib import Path
 
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SIGNED_IN = re.compile(
-    r"\[LocalSessionManager\] Initialization succeeded[^\r\n]*?accountId=(" + UUID + r"), orgId=(" + UUID + r")")
+    r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)?[^\r\n]*?"
+    r"\[LocalSessionManager\] Initialization succeeded[^\r\n]*?accountId=(" + UUID + r"), orgId=(" + UUID + r")", re.M)
 CODE_TURN = re.compile(r"\[keep-awake\] code session hold (taken|released)")
 HISTORY = """sessionId cliSessionId cwd originCwd model effort effortInherited createdAt lastActivityAt
 lastTurnEdgeAt latestUserFrameAt title titleSource titleTurn previousTitles completedTurns lastAssistantUuid
 postTurnSummary postTurnSummaryFor rewindEdges priorCliSessionIds transcriptModelStates sideSessionNotes
 forkedFromSessionId spawnedFrom peerReceipts peerMessaged writtenBranches scheduledTaskId""".split()
+# What the person set on a chat: archived, moved to top level, and its permission mode. Set in the open account; every
+# other account mirrors it, so the next sign-in shows each chat as it was.
+MIRRORED = ("isArchived", "lineageDetached", "lineageDetachedBy", "permissionMode", "bypassChosenInApp", "autoChosenInApp")
+ARCHIVE_INDEX = "archived-sessions.idx"  # Claude's archive index beside the chats, equal to their isArchived flags.
 REOPEN_WAIT = 30 * 60  # How long a reopen waits for running Code turns before asking the user to reopen instead.
+QUIT_WAIT = 2 * 60  # How long Claude gets to quit after being asked.
+LOCK_WAIT = 15 * 60  # How long a run waits for another run publishing the sidebar plan.
 SIDEBAR_NOTICE = "Then run /claude-sync-sidebar in a Claude Code chat in Desktop."
 REOPEN_NOTICE = "Your chats were copied. Quit and reopen Claude to see them. " + SIDEBAR_NOTICE
 
-# One Claude data folder: the account its config says is open, and its running main process, if any.
-Profile = namedtuple("Profile", "root account running pid exe")
+# One Claude data folder: the account and organization its config says it is signed in to, its running main process, if
+# any, and whether switch_claude_account.py added it (it then holds that one account).
+Profile = namedtuple("Profile", "root account org running pid exe added")
 
 
 class Unsure(Exception):
@@ -56,29 +64,15 @@ READ_SCRATCH = None
 
 @contextmanager
 def private_scratch():
-    """TemporaryDirectory is private on POSIX; remove inherited Windows ACLs too."""
+    """A temporary folder only this user can read: mode 700 on macOS; on Windows, inside the user's own profile."""
     with tempfile.TemporaryDirectory(prefix="claude-sidebar-", dir=READ_SCRATCH) as name:
-        folder = Path(name)
-        if os.name == "nt" and READ_SCRATCH is None:
-            # The scheduled task runs under pythonw, which has no console, so each console tool would
-            # otherwise get a console window of its own that flashes up every pass.
-            result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True,
-                                    text=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            sid = next(csv.reader(result.stdout.splitlines()))[-1]
-            if not re.fullmatch(r"S-1-[0-9-]+", sid):
-                raise Unsure("could not establish private scratch permissions")
-            subprocess.run(["icacls", str(folder), "/inheritance:r", "/grant:r", "*" + sid + ":(OI)(CI)F"],
-                           capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        elif os.name != "nt":
-            folder.chmod(0o700)
-        yield folder
+        yield Path(name)
 
 
-def copy_source(path, target):
-    """Read Windows sources with rename/delete sharing, without deletion semantics."""
+def open_source(path):
+    """Open for reading without locking: on Windows with rename/delete sharing, and without deletion semantics."""
     if os.name != "nt":
-        shutil.copyfile(path, target)
-        return
+        return open(path, "rb")
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -97,20 +91,25 @@ def copy_source(path, target):
     except BaseException:
         kernel.CloseHandle(handle)
         raise
-    # open_osfhandle transfers ownership: closing source closes the handle.
-    with os.fdopen(fd, "rb") as source, target.open("wb") as out:
+    return os.fdopen(fd, "rb")  # open_osfhandle transferred ownership: closing the file closes the handle.
+
+
+def copy_source(path, target):
+    with open_source(path) as source, target.open("wb") as out:
         shutil.copyfileobj(source, out)
 
 
 def source_bytes(path):
-    """Copy bytes without taking any source lock; decode only the private copy."""
-    with private_scratch() as folder:
+    """A file's bytes, read without taking any source lock. Claude writes its log and running chats' files every few
+    seconds, so a read that a write overlapped is taken again, up to five times."""
+    for attempt in range(5):
         before = stamp(path)
-        target = folder / "snapshot"
-        copy_source(path, target)
-        if stamp(path) != before:
-            raise Unsure("a source file changed while being copied")
-        return target.read_bytes()
+        with open_source(path) as source:
+            data = source.read()
+        if stamp(path) == before:
+            return data
+        time.sleep(0.1 * (attempt + 1))
+    raise Unsure("a source file kept changing while being read")
 
 
 def read(path):
@@ -138,6 +137,10 @@ def save(path, record, *, new=False):
             pass
 
 
+def mirrored(row):
+    return {"isArchived": bool(row.get("isArchived")), **{k: row[k] for k in MIRRORED[1:] if row.get(k) is not None}}
+
+
 def revision(record):
     return tuple(record.get(k) or 0 for k in ("lastActivityAt", "lastTurnEdgeAt", "latestUserFrameAt"))
 
@@ -147,14 +150,25 @@ def stamp(path):
     return [path.name, s.st_mtime_ns, s.st_size]
 
 
-def read_log(folder):
-    """Every (account, organization) Claude opened, oldest first, and whether a Code turn is running now."""
-    pairs, turn = [], None
-    for path in sorted(folder.glob("main*.log"), key=lambda p: p.stat().st_mtime_ns):
+def read_log(folders):
+    """Every sign-in Claude logged as (local time, account, organization), oldest first, and whether a Code turn is
+    running now. The time is "" when the log line has none."""
+    sign_ins, turn = [], None
+    for path in sorted((p for f in folders for p in f.glob("main*.log")), key=lambda p: p.stat().st_mtime_ns):
         text = source_bytes(path).decode("utf-8", "replace")
-        pairs += SIGNED_IN.findall(text)
+        sign_ins += SIGNED_IN.findall("\n".join(line for line in text.splitlines() if "Initialization succeeded" in line))
         turn = ([turn] + CODE_TURN.findall(text))[-1]
-    return pairs, turn == "taken"
+    return sorted(sign_ins, key=lambda s: s[0]), turn == "taken"
+
+
+def previous_login(pairs, latest):
+    """The (account, organization) open before the latest one, or None. Mid-switch the log briefly pairs the old
+    account with the new org; such a line is followed by the new account with that same org, so it is skipped."""
+    for index in range(len(pairs) - 1, -1, -1):
+        pair, after = pairs[index], pairs[index + 1] if index + 1 < len(pairs) else None
+        if pair != latest and not (after and after[1] == pair[1] and after[0] != pair[0]):
+            return pair
+    return None
 
 
 def upgrade(state, profiles):
@@ -180,6 +194,10 @@ def chat_folders(profiles, logins, latest):
         for folder in (profile.root / "claude-code-sessions").glob("*/*"):
             if folder.is_dir() and re.fullmatch(UUID, folder.parent.name) and re.fullmatch(UUID, folder.name):
                 pairs.add((folder.parent.name, folder.name))
+        if profile.account and profile.org:
+            pairs.add((profile.account, profile.org))
+        if profile.added:
+            pairs = {pair for pair in pairs if pair[0] == profile.account}
         for account, org in sorted(pairs):
             if not (re.fullmatch(UUID, account) and re.fullmatch(UUID, org)):
                 raise Unsure("the state file holds a sign-in that is not an id")
@@ -190,17 +208,32 @@ def chat_folders(profiles, logins, latest):
     return folders
 
 
+def changed_chats(last, stamps):
+    """Names of the chats whose file changed in any folder since the last pass, which left all folders agreeing. None
+    means look at every chat: there was no such pass, or another account is open now."""
+    if not last or last["open"] != stamps["open"] or last["files"].keys() != stamps["files"].keys():
+        return None
+    if not all(isinstance(files, dict) for files in last["files"].values()):
+        return None  # Written before stamps were kept by name.
+    return {name for key, files in stamps["files"].items() for name in files.keys() | last["files"][key].keys()
+            if files.get(name) != last["files"][key].get(name)}
+
+
 def plan(folders, state):
     """Work out the writes: (actions, seen, stamps, filled). actions is None when nothing changed since last time."""
     stamps = {"open": sorted(k for k, f in folders.items() if f[2]),
-              "files": {k: sorted(stamp(p) for p in f[0].glob("local_*.json")) for k, f in folders.items()}}
-    if stamps == state.get("stamps"):
+              "files": {k: {p.name: stamp(p) for p in f[0].glob("local_*.json")} for k, f in folders.items()}}
+    last = state.get("stamps")
+    if stamps == last:
         return None, state["seen"], stamps, []
+    changed = changed_chats(last, stamps)
 
     records, marks, newest, held = {}, {}, {}, {}
     for key, (folder, profile, *_) in folders.items():
         rows = records[key] = {}
         for path in folder.glob("local_*.json"):
+            if changed is not None and path.name not in changed:
+                continue
             try:
                 marks[path] = stamp(path)
                 row = read(path)
@@ -213,26 +246,43 @@ def plan(folders, state):
             if path.name not in newest or revision(row) > revision(newest[path.name]):
                 newest[path.name] = row
 
+    on_screen = [key for key, f in folders.items() if f[3]]
+    authority = records[on_screen[0]] if len(on_screen) == 1 else {}  # With Claude closed nothing is mirrored.
     actions, seen, filled = [], dict(state["seen"]), []
     for key, (folder, profile, is_open, shown) in folders.items():
         rows, known = records[key], set(state["seen"].get(key, []))
-        stale = False
+        final, stale = dict(rows), False
         for name, source in newest.items():
             old = rows.get(name)
             if old is None and name in known:
                 continue  # Removed from this account by the user.
-            if old is not None and (is_open or revision(old) >= revision(source)):
+            newer = old is None or (not is_open and revision(old) < revision(source))
+            want = mirrored(authority[name]) if not is_open and name in authority else None
+            if not newer and (want is None or mirrored(old) == want):
                 continue  # The open account's own entries are left to Claude.
-            row = {**(old or {}), **{k: source[k] for k in HISTORY if k in source}}
+            row = dict(old or {})
+            if newer:
+                row.update({k: source[k] for k in HISTORY if k in source})
             if old is None:
                 row["isArchived"] = source.get("isArchived", False)
                 row["isStarred"] = source.get("isStarred", False)
+            if want is not None:
+                row = {k: v for k, v in row.items() if k not in MIRRORED} | want
             path = folder / name
             actions.append((path, row, old is None, marks.get(path)))
+            final[name] = row
             # Claude read the list on screen when this sign-in opened. A chat the same Claude already held under
             # another sign-in existed then, so the screen lacks it until Claude reopens. A chat only another running
             # profile holds may be newer than this sign-in, so it never makes this one reopen.
             stale |= shown and old is None and profile.root in held[name]
+        index = folder / ARCHIVE_INDEX
+        if authority and not is_open and index.exists():
+            listed = read(index)
+            looked_at = {name[:-5] for name in (final if changed is None else changed)}
+            kept = set() if changed is None else set(listed["archived"]) - looked_at
+            wanted = {"v": 1, "archived": sorted(kept | {name[:-5] for name, row in final.items() if row.get("isArchived")})}
+            if listed != wanted:
+                actions.append((index, wanted, False, stamp(index)))
         seen[key] = sorted(known | set(rows) | set(newest))
         if stale:
             filled.append(key)
@@ -572,14 +622,73 @@ def scope_filings(row):
     return result
 
 
-def sidebar_plan(profiles, folders, state, previous):
+def remote_addresses(ref, now, then):
+    """Where Remote Control reaches this chat, before and after the switch; None if it has no address in either account.
+    Desktop keeps one claude.ai session per account in that account's copy of the chat (bridgeSessionIds, oldest first), so
+    a switch moves the chat to a new address here. Addresses it had here before stay listed, offline, under the name they
+    had then: stale rows with the chat's own name. A chat whose Remote Control is off, or that is archived, has no address."""
+    def live(row):
+        ids = (row or {}).get("bridgeSessionIds") or []
+        return ids, bool(ids) and row.get("remoteControlUserEnabled") is not False and not row.get("isArchived")
+    here, on = live(now)
+    there, was_on = live(then)
+    if not (here or was_on):
+        return None
+    return {"ref": ref, "title": now.get("title"), "old": there[-1] if was_on else None,
+            "new": here[-1] if on else None, "stale": here[:-1] if on else here, "archived": bool(now.get("isArchived"))}
+
+
+def carried_state(folders, before, opened):
+    """What the account open before the switch showed and this one lost, for the skill to restore with Desktop tools.
+    archive: archived there, not here, and not used here since this sign-in. detach: at top level there.
+    Only these directions are carried; an unarchive or a nesting is the person's own act in this account.
+    mode_differs counts chats in use (active in the day before this sign-in or since) whose permission mode differs;
+    modes are the person's, so nothing is planned for them. remote: each chat's Remote Control addresses across the switch."""
+    carry = {"archive": [], "detach": [], "mode_differs": 0, "source": None, "listed": set(), "remote": []}
+    shown = [f[0] for f in folders.values() if f[3]]
+    if before is None or not shown:
+        return carry  # No earlier sign-in, or Claude is closed: nothing was switched from.
+    if not opened:
+        raise Unsure("Claude's log gives no time for the latest sign-in")
+    since = time.mktime(time.strptime(opened, "%Y-%m-%d %H:%M:%S")) * 1000
+    # Its own data folder if it has one; otherwise the folder on screen, where a sign-out and sign-in leaves it.
+    earlier = next((f[0] for f in folders.values() if (f[1].account, f[1].org) == before),
+                   shown[0].parent.parent / before[0] / before[1])
+    if not earlier.is_dir():
+        raise Unsure("the account open before this one has no chat list in this profile")
+    carry["source"] = f"{earlier.parents[2]}|{before[0]}/{before[1]}"  # Its sections give the order to create them in.
+    for path in sorted(shown[0].glob("local_*.json")):
+        ref = "code:" + path.stem
+        try:
+            now = read(path)
+            then = read(earlier / path.name) if (earlier / path.name).exists() else None
+        except FileNotFoundError:
+            continue  # Removed meanwhile.
+        addresses = remote_addresses(ref, now, then)
+        if addresses:
+            carry["remote"].append(addresses)
+        if then is None:
+            continue  # Not in the earlier account.
+        carry["listed"].add(ref)
+        if then.get("isArchived"):
+            if not now.get("isArchived") and (now.get("lastActivityAt") or 0) <= since:
+                carry["archive"].append(ref)
+            continue
+        if then.get("lineageDetached"):
+            carry["detach"].append(ref)  # Desktop can nest a chat whose own flag says top level; the skill checks live.
+        in_use = max(then.get("lastActivityAt") or 0, now.get("lastActivityAt") or 0) >= since - 86_400_000
+        carry["mode_differs"] += in_use and bool(then.get("permissionMode")) and now.get("permissionMode") != then.get("permissionMode")
+    return carry
+
+
+def sidebar_plan(profiles, folders, state, previous, carry):
     """One portable desired state; observation clocks are independent of chat activity."""
     observed = json.loads(json.dumps(previous.get("observations", {})))
     object_shape(observed)
     desired = object_shape(previous.get("desired", {}))
     expected = {row["ref"]: row for row in desired.get("filings", [])}
     now = time.time_ns()
-    candidates, groups, targets, differences = {}, {}, [], []
+    candidates, groups, targets, differences, orders, left_rows = {}, {}, [], [], {}, {}
     counts = {"sidebar_databases": 0, "source_scopes": 0, "group_definitions": 0,
               "sidebar_scopes": 0, "groups": 0,
               "filed_chats": 0, "unfiled_chats": 0, "groups_add": 0, "filings_change": 0,
@@ -608,6 +717,8 @@ def sidebar_plan(profiles, folders, state, previous):
         scopes = data.get("customGroupsByScope", {})
         sections = data.get("codeSidebarByScope", {})
         root_key = str(profile.root)
+        orders.update({root_key + "|" + scope: [s.get("name") for s in row.get("sections", []) if s.get("kind") == "manual"]
+                       for scope, row in sections.items()})
         bucket = object_shape(observed.setdefault(root_key, {}))
         prior_sequence = bucket.get("sequence", 0)
         if sequence < prior_sequence:
@@ -644,6 +755,7 @@ def sidebar_plan(profiles, folders, state, previous):
             differences.append(scopes.get(scope, {}))
         for scope, row in sorted(scopes.items()):
             source = root_key + "|" + scope
+            left_rows[source] = row
             for group in row.get("groups", []):
                 name, mode = group["name"], group.get("mode", "code")
                 if not isinstance(mode, str):
@@ -690,6 +802,15 @@ def sidebar_plan(profiles, folders, state, previous):
     for ref, rows in sorted(candidates.items()):
         winner, apply = choose(rows)
         filings.append({"ref": ref, "group": winner[1], "clock": winner[0], "apply": apply})
+    left = left_rows.get(carry["source"])
+    if left is not None and left.get("groups"):
+        # What the person left in the account open before the switch decides every chat that account lists. The union
+        # above only fills in the rest: retained database versions cannot rank edits across accounts reliably.
+        chosen, names = scope_filings(left), {g["name"] for g in left["groups"]}
+        filings = [{"ref": row["ref"], "group": chosen.get(row["ref"]), "clock": [now, 0], "apply": True}
+                   if row["ref"] in carry["listed"] else row for row in filings]
+        groups = {name: modes for name, modes in groups.items()
+                  if name in names or any(row["apply"] and row["group"] == name for row in filings)}
     counts["sidebar_scopes"] = len(targets)
     counts["groups"] = len(groups)
     counts["filed_chats"] = sum(row["ref"].startswith("code:") and row["group"] is not None for row in filings)
@@ -699,13 +820,26 @@ def sidebar_plan(profiles, folders, state, previous):
         present = scope_filings(row)
         counts["filings_change"] += sum(item["apply"] and present.get(item["ref"], None) != item.get("group")
                                         for item in filings)
+    order = orders.get(carry["source"], [])  # The earlier account's section order; other groups follow by name.
+
+    def rank(name):
+        return (order.index(name) if name in order else len(order), name)
+
+    remote = carry["remote"]
+    counts.update(archive_carry=len(carry["archive"]), detach_carry=len(carry["detach"]),
+                  mode_differs=carry["mode_differs"],
+                  remote_moved=sum(bool(r["old"] and r["new"] and r["old"] != r["new"]) for r in remote),
+                  remote_waiting=sum(bool(r["old"] and not r["new"]) for r in remote),
+                  remote_new=sum(bool(r["new"] and not r["old"]) for r in remote),
+                  remote_stale=sum(len(r["stale"]) for r in remote))
+    # Report only: Desktop's tools can neither move nor retire a claude.ai address; the skill shows the person which is live.
     return {"version": 3, "ready": True, "generated_at": time.time(), "targets": targets,
-            "desired": {"groups": [{"name": name, "modes": sorted(groups[name])} for name in sorted(groups)],
-                        "filings": filings},
-            "observations": observed, "counts": counts}
+            "desired": {"groups": [{"name": name, "modes": sorted(groups[name])} for name in sorted(groups, key=rank)],
+                        "filings": filings, "archive": carry["archive"], "detach": carry["detach"]},
+            "remote": remote, "observations": observed, "counts": counts}
 
 
-def publish_sidebar_plan(profiles, folders, state, state_dir, request):
+def publish_sidebar_plan(profiles, folders, state, state_dir, request, before, opened):
     """All-source barrier and round 3 failure isolation: no partial sidebar plan."""
     path = state_dir / PLAN_NAME
     previous = {}
@@ -716,7 +850,7 @@ def publish_sidebar_plan(profiles, folders, state, state_dir, request):
                 previous = {}  # Reset unlanded plans with incompatible observation fingerprints.
             elif previous.get("version") != 3:
                 raise Unsure("unsupported sidebar plan schema")
-        result = sidebar_plan(profiles, folders, state, previous)
+        result = sidebar_plan(profiles, folders, state, previous, carried_state(folders, before, opened))
     except SIDEBAR_ERRORS:
         result = {"version": 3, "ready": False, "generated_at": time.time(),
                   "targets": [], "desired": previous.get("desired", {}),
@@ -745,6 +879,21 @@ def invalidate_sidebar_plan(state_dir):
         pass  # A state-folder failure must not replace the original count-only error.
 
 
+def write(actions):
+    """Carry out a plan's writes; return how many were left for a later pass."""
+    skipped = 0
+    for path, row, new, mark in actions:
+        try:
+            if not new and stamp(path) != mark:
+                skipped += 1  # It changed since it was read; the next pass looks again.
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            save(path, row, new=new)
+        except (FileExistsError, FileNotFoundError):
+            skipped += 1
+    return skipped
+
+
 def run(system, state_dir, apply, may_reopen, request=None):
     global READ_SCRATCH
     with private_scratch() as scratch:
@@ -761,7 +910,8 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
     before = json.dumps(state, sort_keys=True)
     profiles = system.profiles()
     upgrade(state, profiles)
-    pairs, busy = read_log(system.logs())
+    sign_ins, busy = read_log(system.logs())
+    pairs, opened = [s[1:] for s in sign_ins], sign_ins[-1][0] if sign_ins else ""
     current = {p.account for p in profiles if p.running}
     if None in current:
         raise Unsure("Claude is running, but its config does not name the open account")
@@ -774,7 +924,10 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
         raise Unsure("Claude is running, but its config and log do not agree on the open account")
 
     folders = chat_folders(profiles, state["logins"], latest)
-    sidebar_counts = publish_sidebar_plan(profiles, folders, state, state_dir, request)
+    sidebar_counts = publish_sidebar_plan(profiles, folders, state, state_dir, request,
+                                          previous_login(pairs, latest), opened)
+    if request is not None:
+        return f"DRY RUN {sidebar_counts}"  # A requested plan reads no chat contents beyond its own.
     actions, seen, stamps, filled = plan(folders, state)
     message = "no change"
     if actions is not None:
@@ -784,19 +937,11 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
             return f"DRY RUN {result}"
         if actions and system.profiles() != profiles:
             raise Unsure("Claude opened, quit or switched accounts during this pass")
-        for path, row, new, mark in actions:
-            try:
-                if not new and stamp(path) != mark:
-                    result["skipped"] += 1  # It changed since it was read; the next pass looks again.
-                    continue
-                path.parent.mkdir(parents=True, exist_ok=True)
-                save(path, row, new=new)
-            except (FileExistsError, FileNotFoundError):
-                result["skipped"] += 1
+        result["skipped"] = write(actions)
         state["seen"], state["stamps"] = seen, stamps
         for key in filled:
             profile = folders[key][1]
-            state["reopen"] ={"root": str(profile.root), "pid": profile.pid, "since": time.time()}
+            state["reopen"] = {"root": str(profile.root), "pid": profile.pid, "since": time.time()}
         if actions:
             message = f"APPLIED {result}"
     elif not apply:
@@ -818,7 +963,11 @@ def sync_pass(system, state_dir, apply, may_reopen, request):
     if json.dumps(state, sort_keys=True) != before:
         save(state_file, state)
     if reopen:
-        system.reopen(reopen)
+        system.notify("Copied your chats. Reopening Claude to show them. " + SIDEBAR_NOTICE)
+        if system.quit(reopen):
+            system.open(reopen)
+        else:
+            system.notify(REOPEN_NOTICE)
         message = "REOPENED Claude" if message == "no change" else message + "; REOPENED Claude"
     if sidebar_counts.get("sidebar_unavailable"):
         message += "; sidebar plan unavailable"
@@ -837,10 +986,26 @@ def log(state_dir, message):
     last.write_text(message, "utf-8")
 
 
+def wait_for_lock(system, lock):
+    """A requested plan waits for the running pass instead of returning silently; a scheduled copy can hold the lock for minutes."""
+    print("WAITING: another run is publishing the sidebar plan", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + LOCK_WAIT
+    while not system.lock(lock):
+        if time.monotonic() > deadline:
+            sys.exit(f"SKIPPED: another run held the sidebar plan lock for {LOCK_WAIT // 60} minutes; no plan was published")
+        time.sleep(0.2)
+
+
+def this_system():
+    if os.name == "nt":
+        return Windows()
+    if sys.platform == "darwin":
+        return Mac()
+    sys.exit("Only macOS and Windows are supported.")
+
+
 def main():
-    system = Windows() if os.name == "nt" else Mac() if sys.platform == "darwin" else None
-    if system is None:
-        sys.exit("Only macOS and Windows are supported.")
+    system = this_system()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--apply", action="store_true", help="copy chat indexes (default: only publish sidebar plan and print counts)")
     parser.add_argument("--no-reopen", action="store_true", help="leave a due reopen of Claude to a later pass")
@@ -853,9 +1018,15 @@ def main():
         parser.error("--sidebar-request requires plan mode and a fresh UUID hex nonce")
     system.root_override, system.logs_override = args.root, args.logs
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (args.state_dir / "sync.lock").open("a+b") as lock:
-        if not system.lock(lock):
-            return 0  # Another pass is running.
+    with ExitStack() as stack:
+        # sync.lock guards chat-index copies and state.json, which only --apply writes; the scheduled copy can hold it
+        # for minutes. A plan run writes only the plan, under its own lock, so it never waits for a copy.
+        if args.apply and not system.lock(stack.enter_context((args.state_dir / "sync.lock").open("a+b"))):
+            print("SKIPPED: another sync pass is running")
+            return 0
+        plan_lock = stack.enter_context((args.state_dir / "sidebar-plan.lock").open("a+b"))
+        if not system.lock(plan_lock):
+            wait_for_lock(system, plan_lock)
         try:
             message, code = run(system, args.state_dir, args.apply, not args.no_reopen, args.sidebar_request), 0
         except Unsure as e:
@@ -871,25 +1042,38 @@ def main():
         return code
 
 
-class Mac:
+class Desktop:
+    def profiles(self):
+        """The data folders that hold Code chats."""
+        return [p for p in self.data_folders() if (p.root / "claude-code-sessions").is_dir()]
+
+
+class Mac(Desktop):
     APP = "/Applications/Claude.app"
+    UPDATER = "com.anthropic.claudefordesktop.ShipIt"
     SUPPORT = Path.home() / "Library/Application Support"
     state_dir = SUPPORT / "Claude Chat Index"
+    SIGN_IN_TIP = "Any way of signing in works."
     root_override = logs_override = None
 
-    def profiles(self):
-        roots = [self.root_override] if self.root_override else sorted(self.SUPPORT.glob("Claude*"))
+    def new_folder(self, name):
+        return self.SUPPORT / f"Claude-{name}"
+
+    def data_folders(self):
+        """Claude's usual data folder, then any others. "-3p" is Claude's own folder for third-party providers."""
+        roots = [self.root_override] if self.root_override else [
+            p for p in sorted(self.SUPPORT.glob("Claude*"))
+            if p.is_dir() and p != self.state_dir and not p.name.endswith("-3p")]
         result, mains = [], self.mains()
         for root in roots:
-            if not (root / "claude-code-sessions").is_dir():
-                continue
-            config = read(root / "config.json")
+            config = read(root / "config.json") if (root / "config.json").exists() else {}
             own = re.compile(re.escape(f"--user-data-dir={root}") + r"/?(?= -|$)")
             pids = [pid for pid, cmd in mains.items()
                     if own.search(cmd) or root.name == "Claude" and "--user-data-dir" not in cmd]
             if len(pids) > 1:
                 raise Unsure("Claude is starting or quitting")
-            result.append(Profile(root, config.get("lastKnownAccountUuid"), bool(pids), pids[0] if pids else None, None))
+            result.append(Profile(root, config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid"), bool(pids),
+                                  pids[0] if pids else None, None, root.name.startswith("Claude-")))
         return result
 
     def mains(self):
@@ -959,7 +1143,7 @@ class Mac:
             return executable + " " + " ".join(args[1:])
 
     def logs(self):
-        return self.logs_override or Path.home() / "Library/Logs/Claude"
+        return [self.logs_override or Path.home() / "Library/Logs/Claude"]
 
     def lock(self, file):
         import fcntl
@@ -972,25 +1156,35 @@ class Mac:
     def notify(self, message):
         subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Claude chats"'])
 
-    def reopen(self, profile):
-        self.notify("Copied your chats. Reopening Claude to show them. " + SIDEBAR_NOTICE)
-        # A normal quit, as with Cmd-Q: Claude still asks before stopping running work.
+    def quit(self, profile):
+        """Ask Claude to quit, as with Cmd-Q: it still asks before stopping running work. False if it stayed open."""
         subprocess.run(["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit");'
                         f"$.NSRunningApplication.runningApplicationWithProcessIdentifier({profile.pid}).terminate"],
-                       check=True)
-        deadline = time.monotonic() + 120
+                       check=True, stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + QUIT_WAIT
         while subprocess.run(["ps", "-p", str(profile.pid)], capture_output=True).returncode == 0:
             if time.monotonic() > deadline:
-                return self.notify(REOPEN_NOTICE)
+                return False
             time.sleep(1)
-        extra = [] if profile.root.name == "Claude" else ["-n", "--args", f"--user-data-dir={profile.root}"]
+        return True
+
+    def open(self, profile):
+        # Claude's updater replaces the app right after the last Claude quits; opening it meanwhile could start half of it.
+        deadline = time.monotonic() + QUIT_WAIT
+        while not self.mains() and time.monotonic() < deadline and '"PID"' in subprocess.run(
+                ["launchctl", "list", self.UPDATER], capture_output=True, text=True).stdout:
+            time.sleep(0.5)
+        extra = ["-n", "--args", f"--user-data-dir={profile.root}"] if profile.added else []
         subprocess.run(["open", "-a", self.APP, *extra], check=True)
 
 
-class Windows:
+class Windows(Desktop):
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
         r"\\WindowsApps\\Claude_[^\\]+\\app\\claude\.exe$|\\AnthropicClaude\\(?:app-[^\\]+\\)?claude\.exe$", re.I)
+    # A browser sign-in hands its result to Claude's usual data folder, whichever window asked.
+    SIGN_IN_TIP = ("Use your email address, and if a browser page opens, choose to sign in with a code there and type the "
+                   "code into Claude. Google, Apple and company sign-ins would land on Main instead.")
     root_override = logs_override = None
 
     def __init__(self):
@@ -999,15 +1193,22 @@ class Windows:
         # running this script) into the app's private storage, which the scheduled task never sees.
         self.state_dir = Path.home() / ".claude-chat-index"
 
-    def profiles(self):
-        roots = [self.root_override] if self.root_override else self.find_roots()
+    def new_folder(self, name):
+        return self.state_dir / "accounts" / name
+
+    def data_folders(self):
+        """Claude's own data folders, then those added for more accounts."""
+        added = sorted(p for p in (self.state_dir / "accounts").glob("*") if p.is_dir())
+        roots = [self.root_override] if self.root_override else self.find_roots() + added
         running, pid, exe = self.desktop()
+        # Chromium keeps a file named lockfile in a data folder for as long as that folder is open.
+        # Without that evidence, protect all of Claude's own folders.
+        opened = running and ([r for r in roots if (r / "lockfile").exists()] or [r for r in roots if r not in added]) or []
         result = []
         for root in roots:
             config = read(root / "config.json") if (root / "config.json").exists() else {}
-            # Protect all possible open roots when process attribution is ambiguous.
-            result.append(Profile(root, config.get("lastKnownAccountUuid"), running,
-                                  pid if len(roots) == 1 else None, exe))
+            result.append(Profile(root, config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid"), root in opened,
+                                  pid if opened == [root] else None, exe, root in added))
         return result
 
     def find_roots(self):
@@ -1023,12 +1224,16 @@ class Windows:
 
     def logs(self):
         if self.logs_override:
-            return self.logs_override
-        for folder in [*self.local.glob("Packages/Claude_*/LocalCache/Local/Claude/logs"),
-                       self.local / "Claude/logs", self.roaming / "Claude/logs"]:
-            if (folder / "main.log").is_file():
-                return folder
-        raise Unsure("Claude's main.log was not found")
+            return [self.logs_override]
+        usual = [*self.local.glob("Packages/Claude_*/LocalCache/Local/Claude/logs"),
+                 self.local / "Claude/logs", self.roaming / "Claude/logs"]
+        found = [f for f in usual if (f / "main.log").is_file()][:1]
+        # A folder added for another account can keep its own log, inside it or beside the usual one.
+        for root in (self.state_dir / "accounts").glob("*"):
+            found += [f for f in (root / "logs", self.local / root.name / "logs") if (f / "main.log").is_file()]
+        if not found:
+            raise Unsure("Claude's main.log was not found")
+        return found
 
     def lock(self, file):
         import msvcrt
@@ -1107,10 +1312,12 @@ class Windows:
         code = f"import ctypes; ctypes.windll.user32.MessageBoxW(0, {message!r}, 'Claude chats', 0x40040)"
         subprocess.Popen([sys.executable, "-I", "-c", code], creationflags=0x8)  # DETACHED_PROCESS
 
-    def reopen(self, profile):
+    def quit(self, profile):
+        """Ask Claude to quit the way Windows does when an installer needs an app closed (ENDSESSION_CLOSEAPP). Claude
+        answers it with its own orderly quit; nothing is killed. False if it stayed open."""
         ctypes, wintypes, k, u = self.win32()
         if profile.pid is None:
-            return self.notify(REOPEN_NOTICE)
+            return False
         windows = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -1124,31 +1331,60 @@ class Windows:
         u.EnumWindows(collect, 0)
         process = k.OpenProcess(0x00100000, False, profile.pid)  # SYNCHRONIZE
         if not process:
-            return self.launch(profile.exe)
+            return True  # It has already quit.
         try:
-            # What Windows sends when an installer needs an app closed (ENDSESSION_CLOSEAPP). Claude answers it with
-            # its own orderly quit; nothing is killed. Sent with a timeout, so a busy window cannot stall this pass.
+            # Sent with a timeout, so a busy window cannot stall this pass.
             done = ctypes.c_size_t()
             for message, wparam in ((0x11, 0), (0x16, 1)):  # WM_QUERYENDSESSION, then WM_ENDSESSION
                 for hwnd in windows:
                     u.SendMessageTimeoutW(hwnd, message, wparam, 0x1, 0x2, 5000, ctypes.byref(done))
-            if k.WaitForSingleObject(process, 120_000) != 0:
-                return self.notify(REOPEN_NOTICE)
+            return k.WaitForSingleObject(process, QUIT_WAIT * 1000) == 0
         finally:
             k.CloseHandle(process)
-        self.launch(profile.exe)
 
-    def launch(self, exe):
-        package = re.search(r"\\WindowsApps\\([^\\_]+)_[^\\]*__([^\\]+)\\", exe, re.I)
+    def open(self, profile):
+        option = f'--user-data-dir={profile.root}'
+        package = re.search(r"\\WindowsApps\\([^\\_]+)_[^\\]*__([^\\]+)\\", profile.exe or "", re.I)
+        families = [p.name for p in self.local.glob("Packages/Claude_*")]
         if package:
-            manifest = (Path(exe[:package.end()]) / "AppxManifest.xml").read_text("utf-8")
+            manifest = (Path(profile.exe[:package.end()]) / "AppxManifest.xml").read_text("utf-8")
             app = re.search(r'<Application Id="([^"]+)" Executable="app\\Claude\.exe"', manifest, re.I)
-            target = f"shell:AppsFolder\\{package[1]}_{package[2]}!{app[1] if app else 'Claude'}"
-            subprocess.Popen(["explorer.exe", target])
+            app_id = f"{package[1]}_{package[2]}!{app[1] if app else 'Claude'}"
+        elif not profile.exe and len(families) == 1:
+            app_id = families[0] + "!Claude"  # Claude is closed, so its path is unknown; this is the Store app's id.
         else:
-            stub = Path(exe).parent.parent / "claude.exe"  # The launcher above app-<version>
-            use = stub if Path(exe).parent.name.startswith("app-") and stub.is_file() else Path(exe)
-            subprocess.Popen([str(use)], creationflags=0x8)
+            app_id = None
+        if app_id and profile.added:
+            self.activate(app_id, f'"{option}"')
+        elif app_id:
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
+        else:
+            exe = Path(profile.exe) if profile.exe else self.local / "AnthropicClaude" / "claude.exe"
+            stub = exe.parent.parent / "claude.exe"  # The launcher above app-<version>
+            use = stub if exe.parent.name.startswith("app-") and stub.is_file() else exe
+            subprocess.Popen([str(use), *([option] if profile.added else [])], creationflags=0x8)
+
+    @staticmethod
+    def activate(app_id, arguments):
+        """Start a Store app with arguments: IApplicationActivationManager::ActivateApplication, Windows' own call for it."""
+        import ctypes
+        from ctypes import wintypes
+        ole = ctypes.OleDLL("ole32")  # Raises OSError on a failed call.
+        ole.CoInitializeEx(None, 2)
+        guids = []
+        for text in ("{45BA127D-10A8-46EA-8AB7-56EA9078943C}", "{2E941141-7F97-4756-BA1D-9DECDE894A3D}"):
+            guids.append((ctypes.c_byte * 16)())
+            ole.CLSIDFromString(ctypes.c_wchar_p(text), ctypes.byref(guids[-1]))
+        manager = ctypes.c_void_p()
+        ole.CoCreateInstance(ctypes.byref(guids[0]), None, 4, ctypes.byref(guids[1]), ctypes.byref(manager))
+        methods = ctypes.cast(ctypes.cast(manager, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        start = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                   ctypes.POINTER(wintypes.DWORD))(methods[3])
+        release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(methods[2])
+        try:
+            start(manager, app_id, arguments, 0, ctypes.byref(wintypes.DWORD()))
+        finally:
+            release(manager)
 
 
 if __name__ == "__main__":
