@@ -48,6 +48,8 @@ interruptedAtPermissionsCard interruptedInMadeFolder interruptedByAppCrash quitC
 lastTurnCutShort stoppedUntilPersonSends""".split()
 REMOTE = "remoteControlLiveAtUpdateQuit"
 
+SAVE_WAIT = 45  # Chromium saves new cookies, the sign-in among them, every 30 seconds.
+
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
 
 
@@ -338,7 +340,8 @@ def sign_in(system, target, say):
         if time.monotonic() > deadline:
             raise sync.Unsure(f"Still not signed in to {name}. Press Sign in to try again.")
         time.sleep(2)
-    time.sleep(5)  # Claude writes its first settings for the account right after the sign-in.
+    say(f"Signed in to {name}. Letting Claude save that; its window closes by itself in a minute.")
+    time.sleep(SAVE_WAIT)
     if not system.quit(find(system, name)):
         raise sync.Unsure(f"You are signed in to {name}. Close its window yourself.")
     say(f"{name} is ready. Press Switch when you want to move to it.")
