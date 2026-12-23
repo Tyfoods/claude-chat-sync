@@ -9,16 +9,19 @@ It never reads, copies or stores a sign-in, uses the network, needs administrato
 force-closes Claude. Usage comes from what Claude has already written on this computer: its plan-usage-history.json, and
 the usage-limit stops in your chats.
 
-Run it with no arguments for the window, or with --list, --switch NAME or --add NAME.
+Run it with no arguments for the window, or with --list, --switch NAME or --add NAME. --try checks on this computer, with
+two throwaway accounts, that switching works; your own Claude stays open and your own chats are not involved.
 """
 import argparse
 import calendar
 import json
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
+import uuid
 from bisect import bisect_right
 from collections import namedtuple
 from contextlib import contextmanager
@@ -33,6 +36,7 @@ LIMITS = "usage-limits.json"
 WEEK = 7 * 86400
 TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
+OPEN_WAIT = 90  # How long the tryout gives Claude to open.
 SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
 
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
@@ -274,6 +278,73 @@ def go(system, state_dir, name, say):
     say(f"Claude is open on {name}. To carry on in a chat that stopped, open it and type: continue")
 
 
+# Tryout --------------------------------------------------------------------------------------------------------------
+
+def wait_open(system, root):
+    """The profile once Claude has this folder open, given a moment to settle."""
+    deadline = time.monotonic() + OPEN_WAIT
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        profile = next(p for p in system.data_folders() if p.root == root)
+        if profile.running and profile.pid:
+            time.sleep(8)
+            return profile
+    raise sync.Unsure(f"Claude did not open on {root.name} within {OPEN_WAIT} seconds.")
+
+
+def titles(profile):
+    return sorted(sync.read(path)["title"] for path in chat_list(profile).glob("local_*.json"))
+
+
+def throwaway(root, chats):
+    """A made-up account that nobody is signed in to, so Claude opens on its sign-in page."""
+    ids = {"lastKnownAccountUuid": str(uuid.uuid4()), "lastActiveOrgUuid": str(uuid.uuid4())}
+    folder = root / "claude-code-sessions" / ids["lastKnownAccountUuid"] / ids["lastActiveOrgUuid"]
+    folder.mkdir(parents=True)
+    sync.save(root / "config.json", ids, new=True)
+    for title in chats:
+        chat = "local_" + str(uuid.uuid4())
+        sync.save(folder / f"{chat}.json", {"sessionId": chat, "title": title, "lastActivityAt": 1000}, new=True)
+
+
+def try_out(system, say):
+    """Open, switch and close Claude on two throwaway accounts beside the person's own Claude."""
+    base = system.state_dir / "tryout"
+    roots = [base / "accounts" / "Claude-Try-A", base / "accounts" / "Claude-Try-B"]
+    if base.exists():
+        shutil.rmtree(base)
+    own = {p.root: p.pid for p in system.data_folders() if p.running}
+    say(f"Your own Claude: {'open, and it stays open' if own else 'closed'}")
+    throwaway(roots[0], ["first", "second"])
+    throwaway(roots[1], [])
+    system.only = roots
+    try:
+        say("1. Opening a second Claude on throwaway account Try A")
+        system.open(system.data_folders()[0])
+        wait_open(system, roots[0])
+        say("2. Switching from Try A to Try B")
+        switch(system, base, system.data_folders()[1], newest(system), lambda text: say("   " + text))
+        second = wait_open(system, roots[1])
+        if system.data_folders()[0].running:
+            raise sync.Unsure("Try A is still open after the switch.")
+        say("3. Checking that the chats came over")
+        if titles(second) != ["first", "second"]:
+            raise sync.Unsure(f"Try B has these chats instead of both: {titles(second)}")
+        say("4. Closing Try B")
+        if not system.quit(second):
+            raise sync.Unsure("Try B did not close.")
+    finally:
+        for profile in system.data_folders():
+            if profile.running and profile.pid:
+                system.quit(profile)
+        system.only = None
+        time.sleep(5)  # Claude's helper processes let go of the folder a moment after it quits.
+        shutil.rmtree(base)
+    if {p.root: p.pid for p in system.data_folders() if p.running} != own:
+        raise sync.Unsure("Your own Claude did not stay open as it was.")
+    say("PASSED. Switching works on this computer. The throwaway accounts are deleted.")
+
+
 # Window --------------------------------------------------------------------------------------------------------------
 
 class Window:
@@ -383,11 +454,15 @@ def main():
     choice.add_argument("--list", action="store_true", help="show each account and its usage")
     choice.add_argument("--switch", metavar="NAME", help="switch to this account")
     choice.add_argument("--add", metavar="NAME", help="add an account, open it to sign in, and bring your chats over")
+    choice.add_argument("--try", dest="try_out", action="store_true",
+                        help="check with two throwaway accounts that switching works here; your own Claude stays open")
     args = parser.parse_args()
     state_dir = system.state_dir
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        if args.list:
+        if args.try_out:
+            try_out(system, lambda text: print(text, flush=True))
+        elif args.list:
             usage = read_usage(system, state_dir)
             for profile in system.data_folders():
                 print(f"{account_name(profile)}: {status(profile, usage)}")
@@ -397,7 +472,7 @@ def main():
         else:
             Window(system, state_dir).top.mainloop()
     except sync.Unsure as e:
-        sys.exit(str(e))
+        sys.exit(f"FAILED: {e}" if args.try_out else str(e))
 
 
 if __name__ == "__main__":

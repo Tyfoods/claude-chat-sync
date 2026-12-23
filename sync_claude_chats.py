@@ -1016,7 +1016,7 @@ def main():
     args = parser.parse_args()
     if args.sidebar_request and (args.apply or not re.fullmatch(r"[0-9a-f]{32}", args.sidebar_request)):
         parser.error("--sidebar-request requires plan mode and a fresh UUID hex nonce")
-    system.root_override, system.logs_override = args.root, args.logs
+    system.only, system.logs_override = [args.root] if args.root else None, args.logs
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ExitStack() as stack:
         # sync.lock guards chat-index copies and state.json, which only --apply writes; the scheduled copy can hold it
@@ -1054,14 +1054,18 @@ class Mac(Desktop):
     SUPPORT = Path.home() / "Library/Application Support"
     state_dir = SUPPORT / "Claude Chat Index"
     SIGN_IN_TIP = "Any way of signing in works."
-    root_override = logs_override = None
+    only = logs_override = None  # only: look at just these data folders.
+
+    @staticmethod
+    def added(root):
+        return root.name.startswith("Claude-")
 
     def new_folder(self, name):
         return self.SUPPORT / f"Claude-{name}"
 
     def data_folders(self):
         """Claude's usual data folder, then any others. "-3p" is Claude's own folder for third-party providers."""
-        roots = [self.root_override] if self.root_override else [
+        roots = self.only or [
             p for p in sorted(self.SUPPORT.glob("Claude*"))
             if p.is_dir() and p != self.state_dir and not p.name.endswith("-3p")]
         result, mains = [], self.mains()
@@ -1073,7 +1077,7 @@ class Mac(Desktop):
             if len(pids) > 1:
                 raise Unsure("Claude is starting or quitting")
             result.append(Profile(root, config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid"), bool(pids),
-                                  pids[0] if pids else None, None, root.name.startswith("Claude-")))
+                                  pids[0] if pids else None, None, self.added(root)))
         return result
 
     def mains(self):
@@ -1185,7 +1189,7 @@ class Windows(Desktop):
     # A browser sign-in hands its result to Claude's usual data folder, whichever window asked.
     SIGN_IN_TIP = ("Use your email address, and if a browser page opens, choose to sign in with a code there and type the "
                    "code into Claude. Google, Apple and company sign-ins would land on Main instead.")
-    root_override = logs_override = None
+    only = logs_override = None  # only: look at just these data folders.
 
     def __init__(self):
         self.local, self.roaming = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["APPDATA"])
@@ -1196,20 +1200,56 @@ class Windows(Desktop):
     def new_folder(self, name):
         return self.state_dir / "accounts" / name
 
+    @staticmethod
+    def added(root):
+        return root.parent.name == "accounts"
+
     def data_folders(self):
         """Claude's own data folders, then those added for more accounts."""
-        added = sorted(p for p in (self.state_dir / "accounts").glob("*") if p.is_dir())
-        roots = [self.root_override] if self.root_override else self.find_roots() + added
-        running, pid, exe = self.desktop()
-        # Chromium keeps a file named lockfile in a data folder for as long as that folder is open.
-        # Without that evidence, protect all of Claude's own folders.
-        opened = running and ([r for r in roots if (r / "lockfile").exists()] or [r for r in roots if r not in added]) or []
+        roots = self.only or self.find_roots() + sorted(p for p in (self.state_dir / "accounts").glob("*") if p.is_dir())
+        usual = [r for r in roots if not self.added(r)]
+        mains, unreadable = self.mains()
+        named = self.open_folders() if mains else {}
+        pids, unplaced = {}, []
+        for pid in mains:
+            root = next((r for r in roots if pid in named and self.same_folder(named[pid], r)), None)
+            if root:
+                pids[root] = pid
+            elif not (pid in named and self.added(named[pid])):
+                unplaced.append(pid)  # On one of Claude's own folders, but Windows did not say which.
+        protect = unplaced or (unreadable and not mains)  # Then every one of Claude's own folders may be open.
+        if len(unplaced) == 1 == len(usual):
+            pids[usual[0]] = unplaced[0]
         result = []
         for root in roots:
             config = read(root / "config.json") if (root / "config.json").exists() else {}
-            result.append(Profile(root, config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid"), root in opened,
-                                  pid if opened == [root] else None, exe, root in added))
+            result.append(Profile(root, config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid"),
+                                  root in pids or bool(protect and root in usual), pids.get(root),
+                                  mains.get(pids.get(root)) or next(iter(mains.values()), None), self.added(root)))
         return result
+
+    def same_folder(self, named, root):
+        """Inside the Store app, %APPDATA% stands for the package's own copy, so Claude can name that folder either way."""
+        names = [root]
+        if root.parent.name == "Roaming" and root.parent.parent.name == "LocalCache":
+            names.append(self.roaming / root.name)
+        return os.path.normcase(named) in {os.path.normcase(n) for n in names}
+
+    def open_folders(self):
+        """{process id: data folder it has open}. Chromium keeps one message window for each open data folder, named after
+        the folder; a second launch finds the first one the same way."""
+        ctypes, wintypes, _, u = self.win32()
+        u.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowExW.restype = wintypes.HWND
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        folders, window = {}, None
+        while window := u.FindWindowExW(wintypes.HWND(-3), window, "Chrome_MessageWindow", None):  # -3: HWND_MESSAGE.
+            owner, name = wintypes.DWORD(), ctypes.create_unicode_buffer(1024)
+            u.GetWindowThreadProcessId(window, ctypes.byref(owner))
+            u.GetWindowTextW(window, name, len(name))
+            if re.match(r"[A-Za-z]:\\", name.value):
+                folders[owner.value] = Path(name.value)
+        return folders
 
     def find_roots(self):
         """Include conventional and Store profiles, including additional profiles."""
@@ -1263,8 +1303,8 @@ class Windows(Desktop):
                                           wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
         return ctypes, wintypes, k, u
 
-    def desktop(self):
-        """(running, main process id, its path). A claude.exe whose path cannot be read counts as running."""
+    def mains(self):
+        """({process id: path} of each Claude Desktop main process, whether some claude.exe could not be read)."""
         ctypes, wintypes, k, _ = self.win32()
 
         class Entry(ctypes.Structure):
@@ -1302,10 +1342,7 @@ class Windows(Desktop):
                 more = k.Process32NextW(snapshot, ctypes.byref(entry))
         finally:
             k.CloseHandle(snapshot)
-        mains = [(pid, path) for pid, (ppid, path) in found.items() if ppid not in found]
-        if len(mains) == 1:
-            return (True, *mains[0])
-        return bool(found) or unreadable, None, None
+        return {pid: path for pid, (ppid, path) in found.items() if ppid not in found}, unreadable
 
     def notify(self, message):
         """A message box from a separate process, so this pass does not wait for it."""
