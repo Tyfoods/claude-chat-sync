@@ -37,7 +37,7 @@ LIMITS = "usage-limits.json"
 WEEK = 7 * 86400
 TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
-OPEN_WAIT = 90  # How long the tryout gives Claude to open.
+OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
 
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
@@ -336,11 +336,13 @@ def try_out(system, say):
             if profile.running and profile.pid:
                 system.quit(profile)
         system.only = None
-    time.sleep(5)  # Claude's helper processes let go of the folder a moment after it quits.
-    shutil.rmtree(base)  # After a failure it stays for a look, until the next tryout.
     if {p.root: p.pid for p in system.data_folders() if p.running} != own:
         raise sync.Unsure("Your own Claude did not stay open as it was.")
-    say("PASSED. Switching works on this computer. The throwaway accounts are deleted.")
+    time.sleep(5)  # The last of Claude's processes let go of the folder a moment after it quits.
+    shutil.rmtree(base, ignore_errors=True)  # After a failure it stays for a look, until the next tryout.
+    say("PASSED. Switching works on this computer. " + (
+        f"Something still has a throwaway file open, so delete {base} later." if base.exists()
+        else "The throwaway accounts are deleted."))
 
 
 # Window --------------------------------------------------------------------------------------------------------------

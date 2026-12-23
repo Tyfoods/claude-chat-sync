@@ -46,6 +46,7 @@ MIRRORED = ("isArchived", "lineageDetached", "lineageDetachedBy", "permissionMod
 ARCHIVE_INDEX = "archived-sessions.idx"  # Claude's archive index beside the chats, equal to their isArchived flags.
 REOPEN_WAIT = 30 * 60  # How long a reopen waits for running Code turns before asking the user to reopen instead.
 QUIT_WAIT = 2 * 60  # How long Claude gets to quit after being asked.
+HELPERS_WAIT = 60  # Windows: how long Claude's helper processes get to end after it has quit.
 ASK_AGAIN = 20  # Windows: seconds between asking. While Claude is still starting, it may have no window to ask yet.
 LOCK_WAIT = 15 * 60  # How long a run waits for another run publishing the sidebar plan.
 SIDEBAR_NOTICE = "Then run /claude-sync-sidebar in a Claude Code chat in Desktop."
@@ -1311,6 +1312,11 @@ class Windows(Desktop):
 
     def mains(self):
         """({process id: path} of each Claude Desktop main process, whether some claude.exe could not be read)."""
+        found, unreadable = self.processes()
+        return {pid: path for pid, (ppid, path) in found.items() if ppid not in found}, unreadable
+
+    def processes(self):
+        """({process id: (parent's id, path)} of every Claude Desktop process, whether some claude.exe could not be read)."""
         ctypes, wintypes, k, _ = self.win32()
 
         class Entry(ctypes.Structure):
@@ -1348,7 +1354,7 @@ class Windows(Desktop):
                 more = k.Process32NextW(snapshot, ctypes.byref(entry))
         finally:
             k.CloseHandle(snapshot)
-        return {pid: path for pid, (ppid, path) in found.items() if ppid not in found}, unreadable
+        return found, unreadable
 
     def notify(self, message):
         """A message box from a separate process, so this pass does not wait for it."""
@@ -1375,10 +1381,22 @@ class Windows(Desktop):
                     for hwnd in windows:  # Sent with a timeout, so a busy window cannot stall this pass.
                         u.SendMessageTimeoutW(hwnd, message, wparam, 0x1, 0x2, 5000, ctypes.byref(done))
                 if k.WaitForSingleObject(process, ASK_AGAIN * 1000) == 0:
+                    self.wait_for_helpers(profile.pid)
                     return True
             return False
         finally:
             k.CloseHandle(process)
+
+    def wait_for_helpers(self, pid):
+        """Claude's helper processes keep files in its data folder locked for some seconds after it has quit, its cookies
+        among them. Opened again before that, it could look signed out."""
+        *_, k, _ = self.win32()
+        deadline = time.monotonic() + HELPERS_WAIT
+        for helper, (parent, _) in self.processes()[0].items():
+            handle = k.OpenProcess(0x00100000, False, helper) if parent == pid else None  # SYNCHRONIZE
+            if handle:
+                k.WaitForSingleObject(handle, max(0, int((deadline - time.monotonic()) * 1000)))
+                k.CloseHandle(handle)
 
     def windows(self, pid):
         """This process's top-level windows."""
