@@ -267,12 +267,21 @@ def next_account(profiles, current, usage):
                 and not usage.get(p.account, Usage()).out_until), key=order, default=None)
 
 
+def own_disks():
+    """Windows: the disks of this computer, network disks left out. Google Drive appears as one, under any free letter."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    return [Path(f"{letter}:/") for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            if ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\") == 3]
+
+
 def shared_folder():
     """The folder "Claude Accounts" in a cloud drive on this computer, if the person made one, or None."""
     home = Path.home()
     drives = [Path(os.environ[name]) for name in ("OneDriveCommercial", "OneDriveConsumer", "OneDrive") if os.environ.get(name)]
     drives += [home / "Library" / "Mobile Documents" / "com~apple~CloudDocs", home / "iCloudDrive", home / "Dropbox",
-               home / "My Drive"] + ([Path("G:/My Drive")] if os.name == "nt" else [])  # Google Drive's own places.
+               home / "My Drive"] + [disk / "My Drive" for disk in own_disks()]
     stored = home / "Library" / "CloudStorage"
     drives += [place for drive in (sorted(stored.iterdir()) if stored.is_dir() else ()) for place in (drive, drive / "My Drive")]
     return next((drive / SHARED for drive in drives if (drive / SHARED).is_dir()), None)
