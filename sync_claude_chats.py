@@ -1194,18 +1194,13 @@ class Mac(Desktop):
 
     AT_SIGN_IN = Path.home() / "Library/LaunchAgents/local.switch-claude-account.plist"
 
-    def comes_back(self):
-        """Whether the switcher starts when the person signs in to the computer."""
-        return self.AT_SIGN_IN.exists()
-
-    def come_back(self, command):
-        """Start this command at sign-in; None stops that. macOS lists it in System Settings under Login Items."""
-        if command is None:
-            self.AT_SIGN_IN.unlink(missing_ok=True)
-            return
-        self.AT_SIGN_IN.parent.mkdir(exist_ok=True)
-        self.AT_SIGN_IN.write_bytes(plistlib.dumps({
-            "Label": self.AT_SIGN_IN.stem, "ProgramArguments": command, "RunAtLoad": True, "ProcessType": "Interactive"}))
+    def start_at_sign_in(self, command):
+        """macOS lists this in System Settings under Login Items, where the person can turn it off for good."""
+        entry = plistlib.dumps({"Label": self.AT_SIGN_IN.stem, "ProgramArguments": command, "RunAtLoad": True,
+                                "ProcessType": "Interactive"})
+        if not self.AT_SIGN_IN.exists() or self.AT_SIGN_IN.read_bytes() != entry:
+            self.AT_SIGN_IN.parent.mkdir(exist_ok=True)
+            self.AT_SIGN_IN.write_bytes(entry)
 
     @staticmethod
     def frozen(pid):
@@ -1452,26 +1447,20 @@ class Windows(Desktop):
 
     AT_SIGN_IN = r"Software\Microsoft\Windows\CurrentVersion\Run", "Switch Claude Account"
 
-    def comes_back(self):
-        """Whether the switcher starts when the person signs in to the computer."""
+    def start_at_sign_in(self, command):
+        """Task Manager lists this under Startup apps, where the person can turn it off for good. Not for someone signed
+        in with a work or school account: security software there watches for scripts that add themselves to startup."""
+        if os.environ.get("USERDOMAIN", "").upper() != os.environ.get("COMPUTERNAME", "").upper():
+            return
         import winreg
-        key, name = self.AT_SIGN_IN
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as run:
+        (key, name), line = self.AT_SIGN_IN, subprocess.list2cmdline(command)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as run:
             try:
-                return bool(winreg.QueryValueEx(run, name)[0])
+                known = winreg.QueryValueEx(run, name)[0]
             except FileNotFoundError:
-                return False
-
-    def come_back(self, command):
-        """Start this command at sign-in; None stops that. Task Manager lists it under Startup apps, where it can be
-        turned off as well."""
-        import winreg
-        key, name = self.AT_SIGN_IN
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as run:
-            if command is not None:
-                winreg.SetValueEx(run, name, 0, winreg.REG_SZ, subprocess.list2cmdline(command))
-            elif self.comes_back():
-                winreg.DeleteValue(run, name)
+                known = None
+            if known != line:
+                winreg.SetValueEx(run, name, 0, winreg.REG_SZ, line)
 
     def frozen(self, pid):
         """Whether Windows counts one of this process's windows as not responding."""

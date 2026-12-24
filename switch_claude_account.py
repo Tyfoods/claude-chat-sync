@@ -5,8 +5,8 @@ Each account gets its own Claude data folder, opened with Claude's --user-data-d
 sign in to each one once, in Claude's own window. A switch asks Claude to quit the normal way, brings the other account's
 chat list up to date (sync_claude_chats.py does the copying), and opens Claude on that account's folder.
 
-It never uses, copies or stores a sign-in, uses the network, needs administrator rights, or force-closes Claude, and it
-starts by itself only if you tick "Come back after a restart". It reads which account a folder belongs to from Claude's
+It never uses, copies or stores a sign-in, uses the network, needs administrator rights, or force-closes Claude. Once
+opened, it opens again by itself when you sign in to the computer, so a restart brings Claude and your work back. It reads which account a folder belongs to from Claude's
 config.json, where Claude also keeps its sign-in, encrypted; it takes only the two ids. Usage comes from what Claude has
 already written on this computer: its plan-usage-history.json, and the usage-limit stops in your chats.
 
@@ -237,16 +237,20 @@ def mark_work(profile, working):
             sync.save(path, row | marks)
 
 
+def cut_off_at(row):
+    return row.get("interruptedByQuitAt") or row.get("turnOpenAt") or 0
+
+
 def hand_over_work(leaving, target):
     """Move the marks to the account that opens next, so Claude resumes and reconnects those chats there, by its own
-    rules, and not a second time in the account it left."""
+    rules, and not a second time in the account it left. Of two marks on one chat the later one counts: a crash can leave
+    an old one behind."""
     for path in chat_list(leaving).glob("local_*.json"):
         row, there = sync.read(path), chat_list(target) / path.name
-        cut_off = row.get("interruptedByQuitAt") or row.get("turnOpenAt")
-        if row.get("isArchived") or not (cut_off or row.get(REMOTE)) or not there.is_file():
+        if row.get("isArchived") or not (cut_off_at(row) or row.get(REMOTE)) or not there.is_file():
             continue
         chat = sync.read(there)
-        if cut_off:  # With a mark missing, Claude waits for the person; so take each as it is, null included.
+        if cut_off_at(row) > cut_off_at(chat):  # With a mark missing, Claude waits for the person; so take each as it is, null included.
             chat = {k: v for k, v in chat.items() if k not in CUT_OFF} | {k: row[k] for k in CUT_OFF if k in row}
         if row.get(REMOTE):
             chat |= {k: row[k] for k in sync.REMOTE_CHOICE if k in row}
@@ -489,6 +493,14 @@ def come_back(system, state_dir, say):
         go(system, state_dir, account_name(last), say)
 
 
+def survive_restarts(system):
+    """Have the switcher open when the person signs in to this computer, so that a restart brings everything back."""
+    python = Path(sys.executable)
+    quiet = python.with_name("pythonw.exe")  # Windows: the Python without a console window.
+    system.start_at_sign_in([str(quiet if quiet.exists() else python), "-I", str(Path(__file__).resolve()),
+                             "--after-restart"])
+
+
 class Window:
     def __init__(self, system, state_dir, after_restart):
         import tkinter
@@ -510,9 +522,6 @@ class Window:
         self.rows.columnconfigure(0, weight=1, minsize=360)
         self.add_button = ttk.Button(page, text="Add account…", command=self.add)
         self.add_button.grid(sticky="w", pady=(14, 0))
-        self.back = tkinter.BooleanVar(value=system.comes_back())
-        ttk.Checkbutton(page, text="Come back after a restart: open this and Claude when I sign in to this computer",
-                        variable=self.back, command=self.set_back).grid(sticky="w", pady=(14, 0))
         self.note = tkinter.StringVar(value="Checking usage…")
         ttk.Label(page, textvariable=self.note, wraplength=460).grid(sticky="w", pady=(14, 0))
         self.draw()
@@ -569,12 +578,6 @@ class Window:
         self.check_usage(say)
         come_back(self.system, self.state_dir, say)
 
-    def set_back(self):
-        python = Path(sys.executable)
-        quiet = python.with_name("pythonw.exe")  # Windows: the Python without a console window.
-        command = [str(quiet if quiet.exists() else python), "-I", str(Path(__file__).resolve()), "--after-restart"]
-        self.system.come_back(command if self.back.get() else None)
-
     def go(self, name):
         def job(say):
             self.check_usage(say)  # Before leaving: this is when the limit is freshest.
@@ -608,7 +611,7 @@ def main():
     choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
     choice.add_argument("--try", dest="try_out", action="store_true",
                         help="check with two throwaway accounts that switching works here; your own Claude stays open")
-    choice.add_argument("--after-restart", action="store_true", help=argparse.SUPPRESS)  # What the tick box starts.
+    choice.add_argument("--after-restart", action="store_true", help=argparse.SUPPRESS)  # At sign-in.
     args = parser.parse_args()
     state_dir = system.state_dir
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -623,6 +626,7 @@ def main():
             read_usage(system, state_dir)
             go(system, state_dir, args.switch or account_name(add(system, args.add)), print)
         else:
+            survive_restarts(system)
             Window(system, state_dir, args.after_restart).top.mainloop()
     except sync.Unsure as e:
         sys.exit(f"FAILED: {e}" if args.try_out else str(e))
