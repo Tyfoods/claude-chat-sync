@@ -37,7 +37,7 @@ LIMITS = "usage-limits.json"
 DAY = 86400
 WEEK = 7 * DAY
 TAIL = 8 * 1024 * 1024  # How much of the end of each chat is searched for limit stops and unfinished work.
-JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?:(?!</task-notification>).)*?<status>")
+JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?=(?:(?!</task-notification>).)*?<status>)")  # One notice can list several.
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 START_WAIT = 20  # After a restart: time for the desktop, and a Claude that starts by itself, to come up.
