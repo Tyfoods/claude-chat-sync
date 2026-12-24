@@ -40,6 +40,7 @@ import sync_claude_chats as sync  # noqa: E402
 
 SETTINGS = "claude_desktop_config.json"
 USAGE = "usage.json"
+ADDED = "added.json"  # When "Add account" had a second Claude open.
 ASKED = "asked.json"  # What --ask leaves for the open window.
 ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
 HOLD = "hold.json"  # What --hold leaves for it.
@@ -56,6 +57,7 @@ LOOK = 60  # How often the open window looks whether to switch by itself.
 LATE_ANSWERS = 60
 RECENT = 15 * 60  # What each look reads: the chats used in the last while. The first one reads a week.
 COUNTDOWN = 60  # How long the person can still say "Not now".
+TRIES = 3  # How often a switch by itself may go wrong for one limit stop before it is left to the person.
 REST = 5 * 60  # Between two switches by itself, so that trouble never turns into a burst of restarts.
 SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
 
@@ -98,6 +100,30 @@ def signed_in(profile):
 
 def chat_list(profile):
     return profile.root / "claude-code-sessions" / profile.account / profile.org
+
+
+def switches(system, state_dir):
+    """(time, account, organization) of each time Claude opened an account to work on it, oldest first. The sign-ins of
+    "Add account" are left out: the person went on working in the Claude beside it."""
+    file, found = state_dir / ADDED, []
+    spans = sync.read(file) if file.exists() else []
+    for at, account, org in sync.read_log(system.logs())[0]:
+        when = time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S")) if at else 0
+        if not any(start <= when <= end for start, end in spans):
+            found.append((when, account, org))
+    return found
+
+
+@contextmanager
+def signing_in_beside(state_dir):
+    """Remember when "Add account" had a second Claude open. The end is a guess until it is known."""
+    file, start = state_dir / ADDED, time.time() - 5
+    spans = sync.read(file) if file.exists() else []
+    sync.save(file, spans + [[start, start + SIGN_IN_WAIT + 10 * 60]])
+    try:
+        yield
+    finally:
+        sync.save(file, spans + [[start, time.time() + 5]])
 
 
 def last_open(profiles, sign_ins):
@@ -183,9 +209,8 @@ def record_usage(system, state_dir, since):
     """What Claude has recorded about each account: {account: {"stopped": [at, resets], "answered": at, "week": a weekly
     reset, "used": [at, percent of the week]}}, brought up to date from the chats used since then."""
     profiles, found = system.data_folders(), {}
-    sign_ins, _ = sync.read_log(system.logs())
-    starts = [time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S")) for at, *_ in sign_ins if at]
-    accounts = [account for at, account, _ in sign_ins if at]
+    sign_ins = switches(system, state_dir)
+    starts, accounts = [at for at, *_ in sign_ins if at], [account for at, account, _ in sign_ins if at]
     source = last_open(profiles, sign_ins)
     for at, resets in recent_turns(source, since) if source else ():
         index = bisect_right(starts, at) - 1
@@ -246,23 +271,16 @@ def status(profile, usage):
     return text
 
 
-def elsewhere(others, profiles):
-    """A line for each of the person's other computers: the account it is on, by the name it has here."""
-    names = {p.account: account_name(p) for p in profiles if p.account}
-    for other in others:
-        account = other.get("account")
-        yield (f"{other['computer']}: on {names.get(account) or other.get('name', 'no account')}"
-               f"{'' if account in names or not account else ' (not signed in here)'}, seen {clock(other['at'])}")
-
-
 # Switching by itself, and the person's other computers ---------------------------------------------------------------
 
-def next_account(profiles, current, usage):
+def next_account(profiles, current, usage, failed):
     """The account to go on with: the one with usage left whose week resets soonest, so that no usage expires unused. One
-    that was almost used up when Claude last recorded it comes last."""
+    that was almost used up when Claude last recorded it comes last, and so does one where a switch went wrong (failed:
+    {name: how often})."""
     def order(profile):
         use = usage.get(profile.account, Usage())
-        return (use.percent or 0) >= 97, use.week or math.inf, use.percent or 0, profile.account
+        return (failed.get(account_name(profile), 0), (use.percent or 0) >= 97, use.week or math.inf, use.percent or 0,
+                profile.account)
     return min((p for p in profiles if signed_in(p) and p.account != current.account
                 and not usage.get(p.account, Usage()).out_until), key=order, default=None)
 
@@ -289,45 +307,79 @@ def shared_folder():
 
 class Computers:
     """What each of the person's computers tells the others, in a file of its own: the account it is on, the last choice of
-    an account as [at, account], and what it knows about usage. Without a shared folder there is only this computer."""
+    an account as [at, account], and what it knows about usage. This computer keeps its own copy, so that trouble with the
+    shared folder only means that the others are not seen for a while."""
 
     def __init__(self, state_dir):
-        self.name, folder = platform.node().split(".")[0] or "This computer", shared_folder()
-        self.file = (folder or state_dir) / f"computer-{re.sub(r'[^A-Za-z0-9-]', '-', self.name)}.json"
+        self.name, self.file = platform.node().split(".")[0] or "This computer", state_dir / "this-computer.json"
         self.mine = sync.read(self.file) if self.file.exists() else {"computer": self.name, "chosen": [0, ""]}
-        self.others = []
-        for path in sorted(self.file.parent.glob("computer-*.json")) if folder else ():
-            if path != self.file:
-                try:
-                    self.others.append(sync.read(path))
-                except (OSError, ValueError):
-                    continue  # The cloud drive is bringing it down at this moment.
+        self.others, self.trouble, self.folder, notes = [], None, None, []
+        try:
+            self.folder = shared_folder()
+            notes = sorted(self.folder.glob("computer-*.json")) if self.folder else []
+        except OSError as e:
+            self.trouble = str(e)
+        for path in notes:
+            try:
+                other = sync.read(path)
+                at, account = other["chosen"]
+                read_usage(together(other["usage"], {}))  # Damaged numbers show here.
+                if other["computer"] != self.name and max(at, other["at"]) < time.time() + DAY:
+                    self.others.append(other)
+            except Exception:  # Half synced, or damaged: that computer is seen again with its next note.
+                continue
 
     def usage(self, records):
         for other in self.others:
-            records = together(records, other.get("usage", {}))
+            records = together(records, other["usage"])
         return records
 
     def tell(self, current, records, chosen=None):
-        """Write this computer's file, if it says something new or is ten minutes old."""
+        """Write this computer's note, if it says something new or is ten minutes old."""
         news = self.mine | {"usage": records, "chosen": chosen or self.mine["chosen"]}
         if current:
             news |= {"account": current.account, "name": account_name(current)}
         if news != self.mine or time.time() - self.mine.get("at", 0) > 600:
             self.mine = news | {"at": time.time()}
             sync.save(self.file, self.mine)
+        if self.folder:
+            note = self.folder / f"computer-{re.sub(r'[^A-Za-z0-9-]', '-', self.name)}.json"
+            try:
+                if not note.exists() or sync.source_bytes(note) != self.file.read_bytes():
+                    sync.save(note, self.mine)
+            except (OSError, sync.Unsure) as e:
+                self.trouble = str(e)
+
+    def choice(self, account):
+        """A choice made now: newer than every one known, even if another computer's clock is ahead."""
+        return [max(time.time(), *(note["chosen"][0] + 1 for note in (self.mine, *self.others))), account]
 
     def newer_choice(self):
         """The computer with the newest choice of an account, if that is another one."""
         last = max(self.others, key=lambda other: other["chosen"], default=None)
         return last if last and last["chosen"] > self.mine["chosen"] else None
 
+    def lines(self, profiles):
+        """What the window says about the other computers, with each account by the name it has here."""
+        names = {p.account: account_name(p) for p in profiles if p.account}
+        for other in self.others:
+            account = other.get("account")
+            yield (f"{other['computer']}: on {names.get(account) or other.get('name', 'no account')}"
+                   f"{'' if account in names or not account else ' (not signed in here)'}, seen {clock(other['at'])}")
+        if self.trouble:
+            yield f"The folder that links your computers cannot be used right now: {self.trouble}"
+        elif not self.folder:
+            yield "Not linked with your other computers."
+        elif not self.others:
+            yield "Linked. No other computer has left its note yet."
+
 
 Move = namedtuple("Move", "name why chosen key")  # key: what "Not now" is remembered by.
 
 
-def next_move(system, state_dir, since):
-    """(the switch to make now without being asked, or None; usage; the other computers)."""
+def next_move(system, state_dir, since, held=(), failed=None):
+    """(the switch to make now without being asked, or None; usage; the other computers). held: the switches the person
+    said "Not now" to, and those that went wrong too often."""
     computers = Computers(state_dir)
     records = computers.usage(record_usage(system, state_dir, since))
     usage, profiles = read_usage(records), system.data_folders()
@@ -339,10 +391,12 @@ def next_move(system, state_dir, since):
     there = next((p for p in profiles if other and signed_in(p) and p.account == other["chosen"][1]), None)
     if there and there.account != current.account and not usage.get(there.account, Usage()).out_until:
         name = account_name(there)
-        return Move(name, f"{other['computer']} moved to {name}.", other["chosen"], tuple(other["chosen"])), usage, computers
+        follow = Move(name, f"{other['computer']} moved to {name}.", other["chosen"], tuple(other["chosen"]))
+        if follow.key not in held:
+            return follow, usage, computers
     out_until = usage.get(current.account, Usage()).out_until
-    following = next_account(profiles, current, usage) if out_until else None
-    if not following:
+    following = next_account(profiles, current, usage, failed or {}) if out_until else None
+    if not following or (current.account, out_until) in held:
         return None, usage, computers
     return Move(account_name(following), f"{account_name(current)} is out of usage until {clock(out_until)}.", None,
                 (current.account, out_until)), usage, computers
@@ -544,9 +598,9 @@ def bring_chats(system, state_dir, source, target, running, say):
         follow_moved_folders(target, profiles)
 
 
-def newest(system):
+def newest(system, state_dir):
     """The account whose chat list is the newest, or None."""
-    return last_open(system.data_folders(), sync.read_log(system.logs())[0])
+    return last_open(system.data_folders(), switches(system, state_dir))
 
 
 def switch(system, state_dir, target, source, say):
@@ -639,12 +693,13 @@ def go(system, state_dir, name, say, chosen=None):
     """chosen: the choice of another computer, [at, account], if this one only follows it."""
     target = find(system, name)
     if not signed_in(target):
-        sign_in(system, target, say)
+        with signing_in_beside(state_dir):
+            sign_in(system, target, say)
         return
     begun = time.strftime("%Y-%m-%d %H:%M:%S")
-    switch(system, state_dir, target, newest(system), say)
+    switch(system, state_dir, target, newest(system, state_dir), say)
     computers = Computers(state_dir)
-    computers.tell(target, computers.mine.get("usage", {}), chosen or [time.time(), target.account])
+    computers.tell(target, computers.mine.get("usage", {}), chosen or computers.choice(target.account))
     if not settle(system, name, say):
         raise sync.Unsure(f"Claude is not settling on {name}. If it has closed, press Switch to open it again.")
     say(f"Claude is ready on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
@@ -700,7 +755,7 @@ def try_out(system, say):
         system.open(system.data_folders()[0])
         wait_open(system, roots[0])
         say("2. Switching from Try A to Try B")
-        switch(system, base, system.data_folders()[1], newest(system), lambda text: say("   " + text))
+        switch(system, base, system.data_folders()[1], newest(system, base), lambda text: say("   " + text))
         second = wait_open(system, roots[1])
         if system.data_folders()[0].running:
             raise sync.Unsure("Try A is still open after the switch.")
@@ -733,7 +788,7 @@ def come_back(system, state_dir, say):
     if any(p.running for p in system.data_folders()):
         say("Claude is already open. If a chat that was working does not carry on, press Refresh chats.")
         return
-    last = newest(system)
+    last = newest(system, state_dir)
     if last:
         go(system, state_dir, account_name(last), say)
 
@@ -757,9 +812,9 @@ def count_down(plan, held, say):
     return plan.key not in held
 
 
-def move(system, state_dir, plan, say):
+def move(system, state_dir, plan, say, held=(), failed=None):
     """Do a switch that nobody asked for just now, unless the usage says something else by now."""
-    now = next_move(system, state_dir, time.time() - RECENT)[0]
+    now = next_move(system, state_dir, time.time() - RECENT, held, failed)[0]
     if not now or now.name != plan.name or held_until(state_dir) > time.time():
         say("")
         return  # A chat got an answer meanwhile, or another account came first.
@@ -777,8 +832,10 @@ class Window:
         from tkinter import simpledialog, ttk
         self.system, self.state_dir, self.ttk = system, state_dir, ttk
         self.simpledialog = simpledialog
-        self.done, self.working, self.looking, self.usage, self.others = queue.Queue(), False, False, {}, []
-        self.plan, self.held, self.looked, self.rest_until = None, set(), 0, 0  # plan: while it is counting down.
+        self.done, self.working, self.looking, self.usage, self.lines = queue.Queue(), False, False, {}, []
+        self.plan, self.looked, self.rest_until = None, 0, 0  # plan: while it is counting down.
+        self.held, self.failed, self.tries = set(), {}, {}
+        self.read_until = time.time() - WEEK  # The chats have been read for limit stops up to here.
         self.top = tkinter.Tk()
         self.top.title("Switch Claude Account")
         self.top.resizable(False, False)
@@ -819,7 +876,7 @@ class Window:
             self.ttk.Button(self.rows, text=label, width=14, state=state, command=lambda n=name: self.go(n)).grid(
                 row=index, column=1, padx=(16, 0))
         self.add_button.configure(state=state)
-        self.elsewhere.set("\n".join(elsewhere(self.others, profiles)))
+        self.elsewhere.set("\n".join(self.lines))
         if self.plan:
             self.hold_button.grid()
         else:
@@ -845,6 +902,15 @@ class Window:
         threading.Thread(target=run, daemon=True).start()
 
     def poll(self):
+        """Twice a second, for as long as the window is open, whatever goes wrong in between."""
+        try:
+            self.step()
+        except Exception as e:
+            self.note.set(f"Something went wrong: {type(e).__name__}: {e}")
+        finally:
+            self.top.after(500, self.poll)
+
+    def step(self):
         while not self.done.empty():
             kind, what = self.done.get()
             if kind == "say":
@@ -870,14 +936,15 @@ class Window:
         if not (self.working or self.looking) and time.time() - self.looked > LOOK:
             self.looking, self.looked = True, time.time()
             self.run(self.look, "looked")
-        self.top.after(500, self.poll)
 
     def answer_ask(self):
         """Do what --ask left for this window."""
         file = self.state_dir / ASKED
         if file.exists():
-            asked = sync.read(file)
-            file.unlink()
+            try:
+                asked = sync.read(file)
+            finally:
+                file.unlink()
             if time.time() - asked["at"] > ASK_AGE:
                 return  # Meant for a window that has closed since.
             self.top.deiconify()
@@ -885,12 +952,21 @@ class Window:
             if asked["name"]:
                 self.go(asked["name"])
 
-    def look(self, say):
-        plan, usage, computers = next_move(self.system, self.state_dir, time.time() - RECENT)
-        if (usage, computers.others) != (self.usage, self.others):
-            self.usage, self.others = usage, computers.others
+    def read(self):
+        """The plan by the newest usage. It reads on from the last time that worked, however long ago that was."""
+        now = time.time()
+        plan, usage, computers = next_move(self.system, self.state_dir, min(now - RECENT, self.read_until - 60),
+                                           self.held, self.failed)
+        self.read_until = now
+        lines = list(computers.lines(self.system.data_folders()))
+        if (usage, lines) != (self.usage, self.lines):
+            self.usage, self.lines = usage, lines
             self.done.put(("draw", None))
-        if plan and plan.key not in self.held and time.time() > self.rest_until:
+        return plan
+
+    def look(self, say):
+        plan = self.read()
+        if plan and time.time() > self.rest_until:
             wait = held_until(self.state_dir)
             if wait > time.time():
                 say(f"{plan.why} A chat is doing something that must not be cut off, so Claude moves to {plan.name} at "
@@ -899,18 +975,27 @@ class Window:
                 self.done.put(("move", plan))
 
     def move(self, plan, say):
-        if count_down(plan, self.held, say):
-            self.done.put(("counted", None))
-            move(self.system, self.state_dir, plan, say)
+        if not count_down(plan, self.held, say):
+            return
+        self.done.put(("counted", None))
+        try:
+            move(self.system, self.state_dir, plan, say, self.held, self.failed)
+        except Exception as e:
+            self.failed[plan.name] = self.failed.get(plan.name, 0) + 1
+            self.tries[plan.key] = self.tries.get(plan.key, 0) + 1
+            if self.tries[plan.key] < TRIES:
+                raise
+            self.held.add(plan.key)  # No more restarts of Claude for this one; something needs a look.
+            raise sync.Unsure(f"Claude could not switch by itself and has stopped trying: {e} Press Switch to try again.") from e
 
     def hold(self):
-        self.held.add(self.plan.key)
+        if self.plan:  # A second press finds nothing left to hold.
+            self.held.add(self.plan.key)
         self.plan = None
         self.hold_button.grid_remove()
 
     def check_usage(self, say):
-        _, self.usage, computers = next_move(self.system, self.state_dir, time.time() - WEEK)
-        self.others = computers.others
+        self.read()
         say("")
 
     def come_back(self, say):
@@ -965,7 +1050,7 @@ def main():
             _, usage, computers = next_move(system, state_dir, time.time() - WEEK)
             for profile in system.data_folders():
                 print(f"{account_name(profile)}: {status(profile, usage)}")
-            print(*elsewhere(computers.others, system.data_folders()), sep="\n")
+            print(*computers.lines(system.data_folders()), sep="\n")
         elif args.ask:
             name = account_name(find(system, args.ask))
             with only_window(system, state_dir) as free:
