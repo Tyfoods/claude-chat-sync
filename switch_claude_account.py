@@ -111,16 +111,28 @@ def last_open(profiles, sign_ins):
 
 # Usage ---------------------------------------------------------------------------------------------------------------
 
+def histories():
+    """{Claude Code's id of a chat: its history files}. They are looked up by that id and not by the chat's folder, because
+    Claude shortens long folder names, and a chat whose folder moved can still have its history under the old name."""
+    found, projects = {}, Path.home() / ".claude" / "projects"
+    if projects.is_dir():
+        long_paths = "\\\\?\\" if os.name == "nt" else ""  # Lets Windows open paths of 260 characters and more.
+        for folder in os.scandir(long_paths + str(projects)):
+            for file in os.scandir(folder.path) if folder.is_dir() else ():
+                if file.name.endswith(".jsonl"):
+                    found.setdefault(file.name.removesuffix(".jsonl"), []).append(Path(file.path))
+    return found
+
+
 def recent_lines(profile, since):
     """(chat, the last lines of its history) for each of this account's chats used since then."""
+    files = histories()
     for path in chat_list(profile).glob("local_*.json"):
         chat = sync.read(path)
-        if not (chat.get("cliSessionId") and chat.get("cwd")):
-            continue
-        project = re.sub(r"[^A-Za-z0-9]", "-", chat["cwd"])
-        history = Path.home() / ".claude" / "projects" / project / (chat["cliSessionId"] + ".jsonl")
-        if not history.is_file() or history.stat().st_mtime < since:
+        used = [(file.stat().st_mtime, file) for file in files.get(chat.get("cliSessionId"), ()) if file.is_file()]
+        if not used or max(used)[0] < since:
             continue  # The chat ran on another computer, has not started, or was not used since.
+        history = max(used)[1]
         with sync.open_source(history) as source:
             source.seek(max(0, history.stat().st_size - TAIL))
             yield chat["sessionId"], source.read().split(b"\n")[1:]
@@ -442,8 +454,8 @@ def mark_work(profile, undone):
             row = {k: v for k, v in row.items() if k not in ("interruptedByAppCrash", "interruptedByQuitAt")}
         if path.stem in undone and not row.get("interruptedByQuitAt"):
             marks = {"interruptedByQuitAt": now, "interruptedAwaitingPerson": False}
-        elif row.get("interruptedUnseenResume"):  # Cut off again before anyone looked; without this Claude resumes only once.
-            marks = {"interruptedUnseenResume": None}
+        if row.get("interruptedUnseenResume"):  # Cut off again before anyone looked; with this set, Claude resumes only once.
+            marks["interruptedUnseenResume"] = None
         if sync.remote_on(row) and (row.get("lastActivityAt") or 0) > now - WEEK * 1000:
             marks[REMOTE] = {"at": now, "accountId": profile.account}
         if marks and not row.get("isArchived"):
