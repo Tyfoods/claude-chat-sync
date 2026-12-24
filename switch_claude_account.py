@@ -350,15 +350,31 @@ def sign_in(system, target, say):
     say(f"{name} is ready. Press Switch when you want to move to it.")
 
 
+def settle(system, name, say):
+    """Wait until Claude has started and stopped freezing, so the person knows when to click in it. True if it did."""
+    say(f"Claude is starting on {name}. Please don't click in it until this says it is ready, in about "
+        f"{system.SETTLE // 60} minutes: Windows can close an app that is clicked while it is frozen.")
+    opened = calm = time.monotonic()
+    while time.monotonic() < opened + OPEN_WAIT + system.SETTLE:
+        time.sleep(3)
+        profile = find(system, name)
+        if not profile.pid or system.frozen(profile.pid):
+            calm = time.monotonic()
+        elif time.monotonic() > max(opened + system.SETTLE, calm + 30):
+            return True
+    return False
+
+
 def go(system, state_dir, name, say):
     target = find(system, name)
     if not signed_in(target):
         sign_in(system, target, say)
         return
     switch(system, state_dir, target, newest(system), say)
-    say(f"Claude is open on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
-        "within a few minutes. The first time on an account, Claude is slow for the first minutes: let it settle before "
-        "you open a chat. If a chat does not carry on, open it and type: continue")
+    if system.SETTLE and not settle(system, name, say):
+        raise sync.Unsure(f"Claude is not settling on {name}. If it has closed, press Switch to open it again.")
+    say(f"Claude is ready on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
+        "within a few minutes. If one does not, open it and type: continue")
 
 
 # Tryout --------------------------------------------------------------------------------------------------------------
@@ -486,6 +502,7 @@ class Window:
             finally:
                 self.done.put(("end", ""))
         self.working = True
+        self.top.attributes("-topmost", True)  # What it says matters most while Claude is starting.
         self.draw()
         threading.Thread(target=run, daemon=True).start()
 
@@ -496,6 +513,7 @@ class Window:
                 self.note.set(text)
             else:
                 self.working = False
+                self.top.attributes("-topmost", False)
                 self.draw()
         self.top.after(100, self.poll)
 

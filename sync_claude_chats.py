@@ -1081,6 +1081,7 @@ class Desktop:
 
 
 class Mac(Desktop):
+    SETTLE = 0  # macOS does not close an app for being slow to answer.
     QUIT_TIP = ' If Claude asks, press "Quit anyway": its work carries on after the switch.'
     APP = "/Applications/Claude.app"
     UPDATER = "com.anthropic.claudefordesktop.ShipIt"
@@ -1223,6 +1224,9 @@ class Mac(Desktop):
 
 
 class Windows(Desktop):
+    # Claude can freeze for many seconds while it starts and resumes chats, and Windows may close an app that is clicked
+    # while it is frozen. So the switcher says when Claude has settled: this many seconds, the last 30 without a freeze.
+    SETTLE = 180
     QUIT_TIP = ""  # Windows' request to close does not make Claude ask.
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
@@ -1440,6 +1444,11 @@ class Windows(Desktop):
             if handle:
                 k.WaitForSingleObject(handle, max(0, int((deadline - time.monotonic()) * 1000)))
                 k.CloseHandle(handle)
+
+    def frozen(self, pid):
+        """Whether Windows counts one of this process's windows as not responding."""
+        *_, u = self.win32()
+        return any(u.IsHungAppWindow(window) for window in self.windows(pid))
 
     def windows(self, pid):
         """This process's top-level windows."""
