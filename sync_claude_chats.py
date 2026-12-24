@@ -1082,6 +1082,7 @@ class Desktop:
 
 class Mac(Desktop):
     SETTLE = 0  # macOS does not close an app for being slow to answer.
+    FIRST_RUN_WAIT = 0
     QUIT_TIP = ' If Claude asks, press "Quit anyway": its work carries on after the switch.'
     APP = "/Applications/Claude.app"
     UPDATER = "com.anthropic.claudefordesktop.ShipIt"
@@ -1227,6 +1228,7 @@ class Windows(Desktop):
     # Claude can freeze for many seconds while it starts and resumes chats, and Windows may close an app that is clicked
     # while it is frozen. So the switcher says when Claude has settled: this many seconds, the last 30 without a freeze.
     SETTLE = 180
+    FIRST_RUN_WAIT = 5 * 60  # How long a new account gets to download Claude Code and run it once, which is slow.
     QUIT_TIP = ""  # Windows' request to close does not make Claude ask.
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
@@ -1372,17 +1374,16 @@ class Windows(Desktop):
             if not more:
                 raise Unsure("could not list processes")
             while more:
-                if entry.szExeFile.lower() == "claude.exe":
-                    handle = k.OpenProcess(0x1000 | 0x00100000, False, entry.pid)  # Its path; whether it has ended.
+                # One without threads has ended; Windows still lists it because something holds on to it.
+                if entry.szExeFile.lower() == "claude.exe" and entry.cntThreads:
+                    handle = k.OpenProcess(0x1000, False, entry.pid)
                     if not handle:
                         unreadable |= ctypes.get_last_error() != 87  # 87: the process has already exited.
                     else:
                         try:
                             size = wintypes.DWORD(32768)
                             name = ctypes.create_unicode_buffer(size.value)
-                            if k.WaitForSingleObject(handle, 0) == 0:
-                                pass  # It has ended; Windows still lists it because something holds on to it.
-                            elif not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                            if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
                                 unreadable = True
                             elif self.DESKTOP_EXE.search(name.value):
                                 found[entry.pid] = (entry.ppid, name.value)

@@ -49,6 +49,7 @@ lastTurnCutShort stoppedUntilPersonSends""".split()
 REMOTE = "remoteControlLiveAtUpdateQuit"
 
 SAVE_WAIT = 45  # Chromium saves new cookies, the sign-in among them, every 30 seconds.
+FIRST_RUN = re.compile(r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*First run after download", re.M)
 
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
 
@@ -331,10 +332,16 @@ def add(system, name):
     return find(system, name)
 
 
+def ran_once(system, since):
+    """Whether Claude has logged the first run of a newly downloaded Claude Code since this time."""
+    return any(at >= since for folder in system.logs()
+               for at in FIRST_RUN.findall(sync.source_bytes(folder / "main.log").decode("utf-8", "replace")))
+
+
 def sign_in(system, target, say):
     """Open an account that has no sign-in yet beside the Claude that is open, wait for the person to sign in, and close
     it again. The chats come over at the first switch."""
-    name = account_name(target)
+    name, begun = account_name(target), time.strftime("%Y-%m-%d %H:%M:%S")
     system.open(target)
     say(f"Sign in to {name} in the new Claude window. " + system.SIGN_IN_TIP
         + " Your other Claude keeps working. The new window closes by itself once you are signed in.")
@@ -343,8 +350,11 @@ def sign_in(system, target, say):
         if time.monotonic() > deadline:
             raise sync.Unsure(f"Still not signed in to {name}. Press Sign in to try again.")
         time.sleep(2)
-    say(f"Signed in to {name}. Letting Claude save that; its window closes by itself in a minute.")
+    say(f"Signed in to {name}. Claude is getting ready there; its window closes by itself in a few minutes.")
     time.sleep(SAVE_WAIT)
+    deadline = time.monotonic() + system.FIRST_RUN_WAIT
+    while not ran_once(system, begun) and time.monotonic() < deadline:
+        time.sleep(3)  # Closed before this is done, Claude would freeze on it in the middle of the first switch.
     if not system.quit(find(system, name)):
         raise sync.Unsure(f"You are signed in to {name}. Close its window yourself.")
     say(f"{name} is ready. Press Switch when you want to move to it.")
