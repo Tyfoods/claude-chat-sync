@@ -306,8 +306,11 @@ def bring_chats(system, state_dir, source, target, working, say):
     say("Copying your chats. The first time takes longer…" if everywhere else "Bringing your chats over…")
     for profile in stops:
         chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
-    for profile in {p.root: p for p in (last, source) if p in stops}.values():
-        mark_work(profile, working)
+    if source in stops:
+        mark_work(source, working)
+        working = working - {name.removesuffix(".json") for name in written(source)}  # Those have their marks now.
+    if last in stops and (source is None or last.root != source.root):
+        mark_work(last, working)
     for leaving, following in zip(stops, stops[1:]):
         if leaving.root != following.root:
             carry_chats(state, leaving, following)

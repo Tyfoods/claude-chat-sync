@@ -1448,9 +1448,9 @@ class Windows(Desktop):
     AT_SIGN_IN = r"Software\Microsoft\Windows\CurrentVersion\Run", "Switch Claude Account"
 
     def start_at_sign_in(self, command):
-        """Task Manager lists this under Startup apps, where the person can turn it off for good. Not for someone signed
-        in with a work or school account: security software there watches for scripts that add themselves to startup."""
-        if os.environ.get("USERDOMAIN", "").upper() != os.environ.get("COMPUTERNAME", "").upper():
+        """Task Manager lists this under Startup apps, where the person can turn it off for good. Not on a computer of an
+        organization: security software there watches for scripts that add themselves to startup."""
+        if self.of_an_organization():
             return
         import winreg
         (key, name), line = self.AT_SIGN_IN, subprocess.list2cmdline(command)
@@ -1461,6 +1461,14 @@ class Windows(Desktop):
                 known = None
             if known != line:
                 winreg.SetValueEx(run, name, 0, winreg.REG_SZ, line)
+
+    def of_an_organization(self):
+        """Whether this computer is joined to a work or school domain, or the person signed in to it with such an account."""
+        ctypes, wintypes, k, _ = self.win32()
+        domain = ctypes.create_unicode_buffer(256)
+        k.GetComputerNameExW(2, domain, ctypes.byref(wintypes.DWORD(len(domain))))  # 2: ComputerNameDnsDomain.
+        person, computer = (os.environ.get(name, "").upper() for name in ("USERDOMAIN", "COMPUTERNAME"))
+        return bool(domain.value) or person != computer
 
     def frozen(self, pid):
         """Whether Windows counts one of this process's windows as not responding."""
