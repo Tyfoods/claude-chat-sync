@@ -442,6 +442,8 @@ def mark_work(profile, undone):
             row = {k: v for k, v in row.items() if k not in ("interruptedByAppCrash", "interruptedByQuitAt")}
         if path.stem in undone and not row.get("interruptedByQuitAt"):
             marks = {"interruptedByQuitAt": now, "interruptedAwaitingPerson": False}
+        elif row.get("interruptedUnseenResume"):  # Cut off again before anyone looked; without this Claude resumes only once.
+            marks = {"interruptedUnseenResume": None}
         if sync.remote_on(row) and (row.get("lastActivityAt") or 0) > now - WEEK * 1000:
             marks[REMOTE] = {"at": now, "accountId": profile.account}
         if marks and not row.get("isArchived"):
