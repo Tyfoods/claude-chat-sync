@@ -37,7 +37,7 @@ LIMITS = "usage-limits.json"
 DAY = 86400
 WEEK = 7 * DAY
 TAIL = 8 * 1024 * 1024  # How much of the end of each chat is searched for limit stops and unfinished work.
-JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?:(?!</task-notification>).)*?<status>")
+JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?:(?!</task-notification>).)*?<status>(\w+)")
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 START_WAIT = 20  # After a restart: time for the desktop, and a Claude that starts by itself, to come up.
@@ -224,27 +224,37 @@ def running_since():
 
 def left_undone(profile, running):
     """The chats that a switch, a restart, a crash or a usage limit stopped in the past day, going by their histories: an
-    open turn, a limit stop as the last answer, or a background job that never ended."""
+    open turn, a limit stop as the last answer, or a background job that was running, or was killed and the chat has not
+    answered since. Claude writes that a job was killed as it closes, or when it opens the chat again."""
     since = time.time() - DAY
     found = {chat for chat, began in running.items() if began > since}  # One of these may have no history yet.
     for chat, lines in recent_lines(profile, since):
         row = sync.read(chat_list(profile) / f"{chat}.json")
-        began = max(running.get(chat, 0), (row.get("turnOpenAt") or 0) / 1000)
-        finished, limited, jobs = 0, False, set()
+        crashed = row.get("interruptedByQuitAt") if row.get("interruptedByAppCrash") else None
+        began = max(running.get(chat, 0), (row.get("turnOpenAt") or crashed or 0) / 1000)
+        finished, limited, jobs, killed = 0, False, set(), set()
         for at, entry in entries(lines, b'"type":"assistant"', b'"toolUseResult"', b"<task-notification>"):
             result = entry.get("toolUseResult")
             if entry["type"] == "assistant" and not entry.get("isSidechain"):
+                failed = entry.get("isApiErrorMessage")
+                if entry["message"].get("model") == "<synthetic>" and not failed:
+                    continue  # Claude Code's own filler, not an answer.
                 limited = bool(limit_reset(entry)) and at > since
-                if entry["message"].get("stop_reason") not in (None, "tool_use") and not entry.get("isApiErrorMessage"):
-                    finished = at
+                if not failed:
+                    killed.clear()  # The chat has been told.
+                    finished = at if entry["message"].get("stop_reason") not in (None, "tool_use") else finished
             elif isinstance(result, dict) and at > since:
                 jobs.add(result.get("backgroundTaskId"))
                 jobs.add(result.get("agentId") if result.get("status") == "async_launched" else None)
                 jobs.discard(result.get("task_id"))  # Stopped on purpose.
+                killed.discard(result.get("task_id"))
             if result is None:
-                jobs -= set(JOB_ENDED.findall(json.dumps(entry)))
+                for job, how in JOB_ENDED.findall(json.dumps(entry)):
+                    if job in jobs and how in ("killed", "stopped"):
+                        killed.add(job)
+                    jobs.discard(job)
         found.discard(chat)
-        if limited or jobs - {None} or began > max(since, finished):
+        if limited or killed or jobs - {None} or began > max(since, finished):
             found.add(chat)
     return found
 
@@ -267,6 +277,8 @@ def mark_work(profile, undone):
     now = int(time.time() * 1000)
     for path in chat_list(profile).glob("local_*.json"):
         row, marks = sync.read(path), {}
+        if row.get("interruptedByAppCrash"):  # Claude opened after a crash and left this chat for the person.
+            row = {k: v for k, v in row.items() if k not in ("interruptedByAppCrash", "interruptedByQuitAt")}
         if path.stem in undone and not row.get("interruptedByQuitAt"):
             marks = {"interruptedByQuitAt": now, "interruptedAwaitingPerson": False}
         if sync.remote_on(row) and (row.get("lastActivityAt") or 0) > now - WEEK * 1000:
