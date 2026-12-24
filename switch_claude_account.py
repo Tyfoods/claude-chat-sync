@@ -224,10 +224,12 @@ def read_usage(records):
 
 
 def clock(at):
-    """5:20 PM today, or Fri 3:00 PM."""
+    """5:20 PM today, Fri 3:00 PM, or Dec 31, 5:00 AM when the weekday could be taken for another week's."""
     then = time.localtime(at)
     text = time.strftime("%I:%M %p", then).lstrip("0")
-    return text if time.strftime("%x", then) == time.strftime("%x") else time.strftime("%a ", then) + text
+    if time.strftime("%x", then) == time.strftime("%x"):
+        return text
+    return time.strftime("%a " if abs(at - time.time()) < 6 * DAY else "%b %d, ", then) + text
 
 
 def status(profile, usage):
