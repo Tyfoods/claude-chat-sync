@@ -79,7 +79,7 @@ Needs Python 3 and Claude Desktop. Back up `claude-code-sessions` (Store install
 
 This installs the switcher and the sidebar skill. Add `-Background` to also copy chats every 60 seconds with a scheduled task, which you need only if you sign out and in inside Claude. It's safe to run again and keeps the existing state. Check the background copy with `Get-ScheduledTaskInfo claude-chat-sync` and `sync.log`. Remove it with `Unregister-ScheduledTask -TaskName claude-chat-sync`.
 
-The original chat-index sync was tested on Windows 10 with the Store (MSIX) install and Python 3.11; the switcher's tryout passes on Windows 10 with the MSIX install and Python 3.12. The sidebar workflow, and chats that a usage limit or a stopped background job left unfinished, have not been verified on Windows yet.
+The original chat-index sync was tested on Windows 10 with the Store (MSIX) install and Python 3.11; the switcher's tryout passes on Windows 10 with the MSIX install and Python 3.12. So do switching between two signed-in accounts and a restart, with working chats and Remote Control coming back by themselves. The sidebar workflow, and chats that a usage limit stopped, have not been verified on Windows yet.
 
 ## License
 MIT. See LICENSE.
