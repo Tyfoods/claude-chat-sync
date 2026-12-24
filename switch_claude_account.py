@@ -272,6 +272,7 @@ def bring_chats(system, state_dir, source, target, working, say):
     state_file = state_dir / "state.json"
     state = sync.read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
     profiles = system.data_folders()
+    sync.upgrade(state, profiles)
     last = next((p for p in profiles if str(p.root) == state.get("switched_to")),
                 next((p for p in profiles if not p.added), None))
     stops = [p for p in (last, source, target) if p and signed_in(p)]
@@ -356,7 +357,8 @@ def go(system, state_dir, name, say):
         return
     switch(system, state_dir, target, newest(system), say)
     say(f"Claude is open on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
-        "within a few minutes. If one does not, open it and type: continue")
+        "within a few minutes. The first time on an account, Claude is slow for the first minutes: let it settle before "
+        "you open a chat. If a chat does not carry on, open it and type: continue")
 
 
 # Tryout --------------------------------------------------------------------------------------------------------------

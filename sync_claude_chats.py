@@ -185,7 +185,20 @@ def upgrade(state, profiles):
         for target in targets:
             seen[target] = sorted(set(seen.get(target, [])) | set(names))
     state["seen"] = seen
+    if os.name == "nt":
+        follow_moved_folder(seen, profiles)
     state.pop("reopened", None)  # Reopens were once limited to one per sign-in; that record is no longer read.
+
+
+def follow_moved_folder(seen, profiles):
+    """Claude on Windows has moved its own data folder between versions. Take along what was known of the chat lists in
+    it; otherwise chats the person removed would come back."""
+    usual = [p.root for p in profiles if not p.added]
+    for key in list(seen):
+        root, account, org = Path(key).parents[2], Path(key).parent.name, Path(key).name
+        if len(usual) == 1 and root != usual[0] and not Windows.added(root) and not (root / "claude-code-sessions").is_dir():
+            now = str(usual[0] / "claude-code-sessions" / account / org)
+            seen[now] = sorted(set(seen.get(now, [])) | set(seen.pop(key)))
 
 
 def chat_folders(profiles, logins, latest):
@@ -1356,14 +1369,16 @@ class Windows(Desktop):
                 raise Unsure("could not list processes")
             while more:
                 if entry.szExeFile.lower() == "claude.exe":
-                    handle = k.OpenProcess(0x1000, False, entry.pid)
+                    handle = k.OpenProcess(0x1000 | 0x00100000, False, entry.pid)  # Its path; whether it has ended.
                     if not handle:
                         unreadable |= ctypes.get_last_error() != 87  # 87: the process has already exited.
                     else:
                         try:
                             size = wintypes.DWORD(32768)
                             name = ctypes.create_unicode_buffer(size.value)
-                            if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                            if k.WaitForSingleObject(handle, 0) == 0:
+                                pass  # It has ended; Windows still lists it because something holds on to it.
+                            elif not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
                                 unreadable = True
                             elif self.DESKTOP_EXE.search(name.value):
                                 found[entry.pid] = (entry.ppid, name.value)
