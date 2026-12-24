@@ -49,7 +49,8 @@ lastTurnCutShort stoppedUntilPersonSends""".split()
 REMOTE = "remoteControlLiveAtUpdateQuit"
 
 SAVE_WAIT = 45  # Chromium saves new cookies, the sign-in among them, every 30 seconds.
-FIRST_RUN = re.compile(r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*First run after download", re.M)
+REMOTE_TRY = re.compile(r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*?"
+                        r"(Enabling|Failed to toggle) remote control for (?:session )?(local_[0-9a-f-]+)", re.M)
 
 Usage = namedtuple("Usage", "out_until percent seen")  # Times in seconds; None where Claude has recorded nothing.
 
@@ -332,16 +333,16 @@ def add(system, name):
     return find(system, name)
 
 
-def ran_once(system, since):
-    """Whether Claude has logged the first run of a newly downloaded Claude Code since this time."""
-    return any(at >= since for folder in system.logs()
-               for at in FIRST_RUN.findall(sync.source_bytes(folder / "main.log").decode("utf-8", "replace")))
+def ran_once(profile):
+    """Whether this account's Claude has logged the first run of the Claude Code it downloaded (Windows)."""
+    log = profile.root / "logs" / "main.log"
+    return log.is_file() and b"First run after download" in sync.source_bytes(log)
 
 
 def sign_in(system, target, say):
     """Open an account that has no sign-in yet beside the Claude that is open, wait for the person to sign in, and close
     it again. The chats come over at the first switch."""
-    name, begun = account_name(target), time.strftime("%Y-%m-%d %H:%M:%S")
+    name = account_name(target)
     system.open(target)
     say(f"Sign in to {name} in the new Claude window. " + system.SIGN_IN_TIP
         + " Your other Claude keeps working. The new window closes by itself once you are signed in.")
@@ -353,7 +354,7 @@ def sign_in(system, target, say):
     say(f"Signed in to {name}. Claude is getting ready there; its window closes by itself in a few minutes.")
     time.sleep(SAVE_WAIT)
     deadline = time.monotonic() + system.FIRST_RUN_WAIT
-    while not ran_once(system, begun) and time.monotonic() < deadline:
+    while not ran_once(target) and time.monotonic() < deadline:
         time.sleep(3)  # Closed before this is done, Claude would freeze on it in the middle of the first switch.
     if not system.quit(find(system, name)):
         raise sync.Unsure(f"You are signed in to {name}. Close its window yourself.")
@@ -362,8 +363,7 @@ def sign_in(system, target, say):
 
 def settle(system, name, say):
     """Wait until Claude has started and stopped freezing, so the person knows when to click in it. True if it did."""
-    say(f"Claude is starting on {name}. Please don't click in it until this says it is ready, in about "
-        f"{system.SETTLE // 60} minutes: Windows can close an app that is clicked while it is frozen.")
+    say(f"Claude is starting on {name}. " + system.SETTLE_TIP)
     opened = calm = time.monotonic()
     while time.monotonic() < opened + OPEN_WAIT + system.SETTLE:
         time.sleep(3)
@@ -375,16 +375,32 @@ def settle(system, name, say):
     return False
 
 
+def remote_missing(system, target, since):
+    """Titles of the chats whose Remote Control Claude tried to bring back since this time, without success."""
+    last = {}
+    for folder in system.logs():
+        for at, step, chat in REMOTE_TRY.findall(sync.source_bytes(folder / "main.log").decode("utf-8", "replace")):
+            if at >= since:
+                last[chat] = step
+    files = [chat_list(target) / f"{chat}.json" for chat, step in last.items() if step != "Enabling"]
+    return [sync.read(file).get("title") or "an untitled chat" for file in files if file.is_file()]
+
+
 def go(system, state_dir, name, say):
     target = find(system, name)
     if not signed_in(target):
         sign_in(system, target, say)
         return
+    begun = time.strftime("%Y-%m-%d %H:%M:%S")
     switch(system, state_dir, target, newest(system), say)
-    if system.SETTLE and not settle(system, name, say):
+    if not settle(system, name, say):
         raise sync.Unsure(f"Claude is not settling on {name}. If it has closed, press Switch to open it again.")
     say(f"Claude is ready on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
         "within a few minutes. If one does not, open it and type: continue")
+    missing = remote_missing(system, target, begun)
+    if missing:
+        say(f"Claude is ready on {name}, but Remote Control did not come back on for: {', '.join(missing)}. Turn it on in "
+            "that chat; a second try works.")
 
 
 # Tryout --------------------------------------------------------------------------------------------------------------

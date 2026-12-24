@@ -1081,7 +1081,7 @@ class Desktop:
 
 
 class Mac(Desktop):
-    SETTLE = 0  # macOS does not close an app for being slow to answer.
+    SETTLE, SETTLE_TIP = 120, "You can use it now."
     FIRST_RUN_WAIT = 0
     QUIT_TIP = ' If Claude asks, press "Quit anyway": its work carries on after the switch.'
     APP = "/Applications/Claude.app"
@@ -1192,6 +1192,10 @@ class Mac(Desktop):
             return False
 
     @staticmethod
+    def frozen(pid):
+        return False  # macOS does not close an app for being slow to answer, so nothing has to wait for it.
+
+    @staticmethod
     def alive(pid):
         try:
             os.kill(pid, 0)  # Signal 0 only asks whether the process exists.
@@ -1228,6 +1232,8 @@ class Windows(Desktop):
     # Claude can freeze for many seconds while it starts and resumes chats, and Windows may close an app that is clicked
     # while it is frozen. So the switcher says when Claude has settled: this many seconds, the last 30 without a freeze.
     SETTLE = 180
+    SETTLE_TIP = ("Please don't click in it until this says it is ready, in about 3 minutes: Windows can close an app that "
+                  "is clicked while it is frozen.")
     FIRST_RUN_WAIT = 5 * 60  # How long a new account gets to download Claude Code and run it once, which is slow.
     QUIT_TIP = ""  # Windows' request to close does not make Claude ask.
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
