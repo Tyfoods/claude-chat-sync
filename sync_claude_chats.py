@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -1191,17 +1192,24 @@ class Mac(Desktop):
         except BlockingIOError:
             return False
 
+    AT_SIGN_IN = Path.home() / "Library/LaunchAgents/local.switch-claude-account.plist"
+
+    def comes_back(self):
+        """Whether the switcher starts when the person signs in to the computer."""
+        return self.AT_SIGN_IN.exists()
+
+    def come_back(self, command):
+        """Start this command at sign-in; None stops that. macOS lists it in System Settings under Login Items."""
+        if command is None:
+            self.AT_SIGN_IN.unlink(missing_ok=True)
+            return
+        self.AT_SIGN_IN.parent.mkdir(exist_ok=True)
+        self.AT_SIGN_IN.write_bytes(plistlib.dumps({
+            "Label": self.AT_SIGN_IN.stem, "ProgramArguments": command, "RunAtLoad": True, "ProcessType": "Interactive"}))
+
     @staticmethod
     def frozen(pid):
         return False  # macOS does not close an app for being slow to answer, so nothing has to wait for it.
-
-    @staticmethod
-    def alive(pid):
-        try:
-            os.kill(pid, 0)  # Signal 0 only asks whether the process exists.
-        except (ProcessLookupError, PermissionError):  # Ended, or its number now belongs to someone else's process.
-            return False
-        return True
 
     def notify(self, message):
         subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Claude chats"'])
@@ -1400,16 +1408,6 @@ class Windows(Desktop):
             k.CloseHandle(snapshot)
         return found, unreadable
 
-    def alive(self, pid):
-        *_, k, _ = self.win32()
-        process = k.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not process:
-            return False
-        try:
-            return k.WaitForSingleObject(process, 0) != 0  # 0: it has ended.
-        finally:
-            k.CloseHandle(process)
-
     def notify(self, message):
         """A message box from a separate process, so this pass does not wait for it."""
         subprocess.Popen([sys.executable, "-I", __file__, "--notice", message])
@@ -1451,6 +1449,29 @@ class Windows(Desktop):
             if handle:
                 k.WaitForSingleObject(handle, max(0, int((deadline - time.monotonic()) * 1000)))
                 k.CloseHandle(handle)
+
+    AT_SIGN_IN = r"Software\Microsoft\Windows\CurrentVersion\Run", "Switch Claude Account"
+
+    def comes_back(self):
+        """Whether the switcher starts when the person signs in to the computer."""
+        import winreg
+        key, name = self.AT_SIGN_IN
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as run:
+            try:
+                return bool(winreg.QueryValueEx(run, name)[0])
+            except FileNotFoundError:
+                return False
+
+    def come_back(self, command):
+        """Start this command at sign-in; None stops that. Task Manager lists it under Startup apps, where it can be
+        turned off as well."""
+        import winreg
+        key, name = self.AT_SIGN_IN
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as run:
+            if command is not None:
+                winreg.SetValueEx(run, name, 0, winreg.REG_SZ, subprocess.list2cmdline(command))
+            elif self.comes_back():
+                winreg.DeleteValue(run, name)
 
     def frozen(self, pid):
         """Whether Windows counts one of this process's windows as not responding."""

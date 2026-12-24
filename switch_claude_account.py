@@ -5,10 +5,10 @@ Each account gets its own Claude data folder, opened with Claude's --user-data-d
 sign in to each one once, in Claude's own window. A switch asks Claude to quit the normal way, brings the other account's
 chat list up to date (sync_claude_chats.py does the copying), and opens Claude on that account's folder.
 
-It never uses, copies or stores a sign-in, uses the network, needs administrator rights, starts by itself, or
-force-closes Claude. It reads which account a folder belongs to from Claude's config.json, where Claude also keeps its
-sign-in, encrypted; it takes only the two ids. Usage comes from what Claude has already written on this computer: its plan-usage-history.json, and
-the usage-limit stops in your chats.
+It never uses, copies or stores a sign-in, uses the network, needs administrator rights, or force-closes Claude, and it
+starts by itself only if you tick "Come back after a restart". It reads which account a folder belongs to from Claude's
+config.json, where Claude also keeps its sign-in, encrypted; it takes only the two ids. Usage comes from what Claude has
+already written on this computer: its plan-usage-history.json, and the usage-limit stops in your chats.
 
 Run it with no arguments for the window, or with --list, --switch NAME or --add NAME. --try checks on this computer, with
 two throwaway accounts, that switching works; your own Claude stays open and your own chats are not involved.
@@ -39,6 +39,7 @@ WEEK = 7 * DAY
 TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
+START_WAIT = 20  # After a restart: time for the desktop, and a Claude that starts by itself, to come up.
 SIGN_IN_WAIT = 15 * 60  # How long an added account gets to be signed in before the switcher stops waiting.
 
 # Claude's own marks on a chat it was still working on when it quit, and what would hold a resume back. It resumes the
@@ -194,15 +195,17 @@ def written(profile):
     return {path.name: path.stat().st_mtime_ns for path in chat_list(profile).glob("local_*.json")}
 
 
-def working_chats(system):
-    """The chats Claude is working on right now, from Claude Code's own list of its running sessions."""
+def working_chats():
+    """The chats Claude is working on, or was when it crashed or the computer went down, from Claude Code's own list of
+    its running sessions. Of these, Claude only resumes the ones whose last turn was cut off."""
     found = set()
     for path in (Path.home() / ".claude" / "sessions").glob("*.json"):
         try:
             run = sync.read(path)
         except (FileNotFoundError, ValueError):
             continue  # It ended, or is being written this moment.
-        if run.get("entrypoint") == "claude-desktop" and run.get("status") == "busy" and system.alive(run["pid"]):
+        busy = run.get("entrypoint") == "claude-desktop" and run.get("status") == "busy"
+        if busy and (run.get("statusUpdatedAt") or 0) / 1000 > time.time() - DAY:
             found.add(run.get("hostSessionId"))
     return found
 
@@ -285,7 +288,7 @@ def bring_chats(system, state_dir, source, target, working, say):
     for profile in stops:
         chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
     for profile in {p.root: p for p in (last, source) if p in stops}.values():
-        mark_work(profile, working if profile is source else set())
+        mark_work(profile, working)
     for leaving, following in zip(stops, stops[1:]):
         if leaving.root != following.root:
             carry_chats(state, leaving, following)
@@ -303,7 +306,7 @@ def newest(system):
 def switch(system, state_dir, target, source, say):
     """Close Claude, bring the target's chats up to date, and open Claude on it. source: the account just on screen."""
     with no_other_copy(system, state_dir, say):
-        working = working_chats(system)
+        working = working_chats()
         for profile in system.data_folders():
             if profile.running:
                 say(f"Closing Claude on {account_name(profile)}…{system.QUIT_TIP}")
@@ -474,8 +477,20 @@ def try_out(system, say):
 
 # Window --------------------------------------------------------------------------------------------------------------
 
+def come_back(system, state_dir, say):
+    """After a restart: open Claude on the account it was on, with the work that the restart cut off."""
+    say("Waiting a moment for the computer to finish starting…")
+    time.sleep(START_WAIT)
+    if any(p.running for p in system.data_folders()):
+        say("Claude is already open. If a chat that was working does not carry on, press Refresh chats.")
+        return
+    last = newest(system)
+    if last:
+        go(system, state_dir, account_name(last), say)
+
+
 class Window:
-    def __init__(self, system, state_dir):
+    def __init__(self, system, state_dir, after_restart):
         import tkinter
         from tkinter import simpledialog, ttk
         self.system, self.state_dir, self.ttk = system, state_dir, ttk
@@ -495,10 +510,13 @@ class Window:
         self.rows.columnconfigure(0, weight=1, minsize=360)
         self.add_button = ttk.Button(page, text="Add account…", command=self.add)
         self.add_button.grid(sticky="w", pady=(14, 0))
+        self.back = tkinter.BooleanVar(value=system.comes_back())
+        ttk.Checkbutton(page, text="Come back after a restart: open this and Claude when I sign in to this computer",
+                        variable=self.back, command=self.set_back).grid(sticky="w", pady=(14, 0))
         self.note = tkinter.StringVar(value="Checking usage…")
         ttk.Label(page, textvariable=self.note, wraplength=460).grid(sticky="w", pady=(14, 0))
         self.draw()
-        self.work(self.check_usage)
+        self.work(self.come_back if after_restart else self.check_usage)
         self.top.after(100, self.poll)
 
     def draw(self):
@@ -547,6 +565,16 @@ class Window:
         self.usage = read_usage(self.system, self.state_dir)
         say("")
 
+    def come_back(self, say):
+        self.check_usage(say)
+        come_back(self.system, self.state_dir, say)
+
+    def set_back(self):
+        python = Path(sys.executable)
+        quiet = python.with_name("pythonw.exe")  # Windows: the Python without a console window.
+        command = [str(quiet if quiet.exists() else python), "-I", str(Path(__file__).resolve()), "--after-restart"]
+        self.system.come_back(command if self.back.get() else None)
+
     def go(self, name):
         def job(say):
             self.check_usage(say)  # Before leaving: this is when the limit is freshest.
@@ -580,6 +608,7 @@ def main():
     choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
     choice.add_argument("--try", dest="try_out", action="store_true",
                         help="check with two throwaway accounts that switching works here; your own Claude stays open")
+    choice.add_argument("--after-restart", action="store_true", help=argparse.SUPPRESS)  # What the tick box starts.
     args = parser.parse_args()
     state_dir = system.state_dir
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -594,7 +623,7 @@ def main():
             read_usage(system, state_dir)
             go(system, state_dir, args.switch or account_name(add(system, args.add)), print)
         else:
-            Window(system, state_dir).top.mainloop()
+            Window(system, state_dir, args.after_restart).top.mainloop()
     except sync.Unsure as e:
         sys.exit(f"FAILED: {e}" if args.try_out else str(e))
 
