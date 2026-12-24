@@ -274,6 +274,21 @@ def continue_after_limit(leaving, target):
         sync.save(file, settings)
 
 
+def follow_moved_folders(target, profiles):
+    """Chats started without a folder live in Claude's data folder, which Claude on Windows has moved. Only the account
+    whose folder it was knows that; correct the paths for the others, or they could not open those chats."""
+    for path in chat_list(target).glob("local_*.json"):
+        row, moved = sync.read(path), {}
+        for key in ("cwd", "originCwd"):
+            old = row.get(key) or ""
+            inside = re.split(r"[\\/]scratch-workspaces[\\/]", old, maxsplit=1)[1:]
+            if inside and not Path(old).is_dir():
+                places = (p.root / "scratch-workspaces" / inside[0] for p in profiles)
+                moved |= {key: str(place) for place in places if place.is_dir()}
+        if moved:
+            sync.save(path, row | moved)
+
+
 def bring_chats(system, state_dir, source, target, working, say):
     """With Claude closed, bring the target's chat list up to date. After a restart Claude opens on Main by itself, so the
     account opened by the last switch (before any switch, Main) can hold newer chats than the one just on screen; its
@@ -300,6 +315,8 @@ def bring_chats(system, state_dir, source, target, working, say):
     sync.save(state_file, state)
     if everywhere:
         sync.run(system, state_dir, True, False, sidebar=False)
+    if target.added:
+        follow_moved_folders(target, profiles)
 
 
 def newest(system):
