@@ -41,6 +41,8 @@ import sync_claude_chats as sync  # noqa: E402
 SETTINGS = "claude_desktop_config.json"
 USAGE = "usage.json"
 ASKED = "asked.json"  # What --ask leaves for the open window.
+HOLD = "hold.json"  # What --hold leaves for it.
+HOLD_LONGEST = 240  # Minutes. A forgotten hold must not keep the chats stopped all night.
 SHARED = "Claude Accounts"  # The folder in a cloud drive through which the person's computers see each other.
 DAY = 86400
 WEEK = 7 * DAY
@@ -316,6 +318,18 @@ def next_move(system, state_dir, since):
 def ask(state_dir, name):
     """Leave word for the open window: switch to this account, or without a name, come to the front."""
     sync.save(state_dir / ASKED, {"name": name})
+
+
+def hold(state_dir, minutes):
+    """Have the window make no switch by itself for this long; returns until when. An earlier, longer hold stays."""
+    until = max(held_until(state_dir), time.time() + 60 * min(minutes, HOLD_LONGEST))
+    sync.save(state_dir / HOLD, {"until": until})
+    return until
+
+
+def held_until(state_dir):
+    file = state_dir / HOLD
+    return sync.read(file)["until"] if file.exists() else 0
 
 
 @contextmanager
@@ -709,7 +723,7 @@ def count_down(plan, held, say):
 def move(system, state_dir, plan, say):
     """Do a switch that nobody asked for just now, unless the usage says something else by now."""
     now = next_move(system, state_dir, time.time() - RECENT)[0]
-    if not now or now.name != plan.name:
+    if not now or now.name != plan.name or held_until(state_dir) > time.time():
         say("")
         return  # A chat got an answer meanwhile, or another account came first.
     try:
@@ -838,7 +852,12 @@ class Window:
             self.usage, self.others = usage, computers.others
             self.done.put(("draw", None))
         if plan and plan.key not in self.held and time.time() > self.rest_until:
-            self.done.put(("move", plan))
+            wait = held_until(self.state_dir)
+            if wait > time.time():
+                say(f"{plan.why} A chat is doing something that must not be cut off, so Claude moves to {plan.name} at "
+                    f"{clock(wait)}. Press Switch to move now.")
+            else:
+                self.done.put(("move", plan))
 
     def move(self, plan, say):
         if count_down(plan, self.held, say):
@@ -891,6 +910,8 @@ def main():
     choice.add_argument("--switch", metavar="NAME", help="switch to this account")
     choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
     choice.add_argument("--ask", metavar="NAME", help="have the open window switch to this account; for a chat in Claude")
+    choice.add_argument("--hold", metavar="MINUTES", type=int, help="make no switch by itself for this long (at most "
+                        f"{HOLD_LONGEST}); for a chat running something that must not be cut off, such as an install")
     choice.add_argument("--share", metavar="DRIVE", help="make the folder in this cloud drive that links your computers")
     choice.add_argument("--try", dest="try_out", action="store_true",
                         help="check with two throwaway accounts that switching works here; your own Claude stays open")
@@ -913,6 +934,8 @@ def main():
                     raise sync.Unsure("The switcher is not open on this computer. Open Switch Claude Account first.")
             ask(state_dir, name)
             print(f"Asked. The switcher closes Claude and opens it on {name} within a minute.")
+        elif args.hold:
+            print(f"No switch by itself before {clock(hold(state_dir, args.hold))}. The person can still press Switch.")
         elif args.share:
             (Path(args.share).expanduser().resolve(strict=True) / SHARED).mkdir(exist_ok=True)
             print(f"Your computers now see each other through {shared_folder()}." if shared_folder() else
