@@ -126,6 +126,13 @@ def signing_in_beside(state_dir):
         sync.save(file, spans + [[start, time.time() + 5]])
 
 
+def no_longer_beside(state_dir):
+    """Before a switch: an "Add account" that was cut short has only a guessed end, which must not cover this switch."""
+    file, latest = state_dir / ADDED, time.time() - 1  # Claude's log has whole seconds only.
+    if file.exists():
+        sync.save(file, [[start, min(end, latest)] for start, end in sync.read(file)])
+
+
 def last_open(profiles, sign_ins):
     """The account that is open, or was open last: its chat list is the newest."""
     for profile in profiles:
@@ -697,6 +704,7 @@ def go(system, state_dir, name, say, chosen=None):
             sign_in(system, target, say)
         return
     begun = time.strftime("%Y-%m-%d %H:%M:%S")
+    no_longer_beside(state_dir)
     switch(system, state_dir, target, newest(system, state_dir), say)
     computers = Computers(state_dir)
     computers.tell(target, computers.mine.get("usage", {}), chosen or computers.choice(target.account))
@@ -885,9 +893,9 @@ class Window:
     def work(self, job):
         """Run a job off the window's thread; what it says comes back through the queue."""
         self.working = True
+        self.run(job, "end")  # First, because its end is what frees the buttons again, whatever happens below.
         self.top.attributes("-topmost", True)  # What it says matters most while Claude is starting.
         self.draw()
-        self.run(job, "end")
 
     def run(self, job, end):
         def run():
