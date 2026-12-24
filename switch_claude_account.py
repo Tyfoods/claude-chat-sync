@@ -36,7 +36,8 @@ SETTINGS = "claude_desktop_config.json"
 LIMITS = "usage-limits.json"
 DAY = 86400
 WEEK = 7 * DAY
-TAIL = 4 * 1024 * 1024  # How much of the end of each chat is searched for a usage-limit stop.
+TAIL = 8 * 1024 * 1024  # How much of the end of each chat is searched for limit stops and unfinished work.
+JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?:(?!</task-notification>).)*?<status>")
 LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 START_WAIT = 20  # After a restart: time for the desktop, and a Claude that starts by itself, to come up.
@@ -93,34 +94,47 @@ def last_open(profiles, sign_ins):
 
 # Usage ---------------------------------------------------------------------------------------------------------------
 
-def recent_turns(profile, since):
-    """(chat, time, reset time or None) for each recent answer in this account's chats, oldest first within a chat; a
-    reset time marks a usage-limit stop."""
+def recent_lines(profile, since):
+    """(chat, the last lines of its history) for each of this account's chats used since then."""
     for path in chat_list(profile).glob("local_*.json"):
         chat = sync.read(path)
         if (chat.get("lastActivityAt") or 0) / 1000 < since or not (chat.get("cliSessionId") and chat.get("cwd")):
             continue
         project = re.sub(r"[^A-Za-z0-9]", "-", chat["cwd"])
-        transcript = Path.home() / ".claude" / "projects" / project / (chat["cliSessionId"] + ".jsonl")
-        if not transcript.is_file():
+        history = Path.home() / ".claude" / "projects" / project / (chat["cliSessionId"] + ".jsonl")
+        if not history.is_file():
             continue  # The chat ran on another computer, or has not started.
-        with sync.open_source(transcript) as source:
-            source.seek(max(0, transcript.stat().st_size - TAIL))
-            lines = source.read().split(b"\n")[1:]
-        for line in lines:
-            if b'"type":"assistant"' not in line:
-                continue
+        with sync.open_source(history) as source:
+            source.seek(max(0, history.stat().st_size - TAIL))
+            yield chat["sessionId"], source.read().split(b"\n")[1:]
+
+
+def entries(lines, *signs):
+    """(time, entry) for each line that holds one of these signs."""
+    for line in lines:
+        if any(sign in line for sign in signs):
             try:
-                turn = json.loads(line)
+                entry = json.loads(line)
             except ValueError:
                 continue  # Claude is still writing this line.
-            at = calendar.timegm(time.strptime(turn["timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
-            if turn.get("error") == "rate_limit":
-                limit = (turn.get("apiErrorParams") or {}).get("rate_limit_info") or turn.get("quotaLimits") or {}
-                if limit.get("resetsAt"):
-                    yield chat["sessionId"], at, limit["resetsAt"]
-            elif not turn.get("isApiErrorMessage"):
-                yield chat["sessionId"], at, None
+            if entry.get("timestamp"):
+                yield calendar.timegm(time.strptime(entry["timestamp"][:19], "%Y-%m-%dT%H:%M:%S")), entry
+
+
+def limit_reset(answer):
+    """When the usage limit resets, if this answer is a usage-limit stop."""
+    if answer.get("error") == "rate_limit":
+        limit = (answer.get("apiErrorParams") or {}).get("rate_limit_info") or answer.get("quotaLimits") or {}
+        return limit.get("resetsAt")
+    return None
+
+
+def recent_turns(profile, since):
+    """(time, reset time or None) for each recent answer in this account's chats; a reset time marks a usage-limit stop."""
+    for _, lines in recent_lines(profile, since):
+        for at, entry in entries(lines, b'"type":"assistant"'):
+            if entry["type"] == "assistant" and (limit_reset(entry) or not entry.get("isApiErrorMessage")):
+                yield at, limit_reset(entry)
 
 
 def read_usage(system, state_dir):
@@ -133,7 +147,7 @@ def read_usage(system, state_dir):
     limits = {account: tuple(row) for account, row in sync.read(saved).items()} if saved.exists() else {}
     answered = {}
     source = last_open(profiles, sign_ins)
-    for _, at, resets in recent_turns(source, now - WEEK) if source else ():
+    for at, resets in recent_turns(source, now - WEEK) if source else ():
         index = bisect_right(starts, at) - 1
         if index < 0:
             continue  # Before the oldest sign-in still in Claude's log.
@@ -195,18 +209,43 @@ def written(profile):
     return {path.name: path.stat().st_mtime_ns for path in chat_list(profile).glob("local_*.json")}
 
 
-def working_chats():
-    """The chats Claude is working on, or was when it crashed or the computer went down, from Claude Code's own list of
-    its running sessions. Of these, Claude only resumes the ones whose last turn was cut off."""
-    found = set()
+def running_since():
+    """{chat: when its turn began} for the chats Claude is working on now, from Claude Code's own list of its sessions."""
+    found = {}
     for path in (Path.home() / ".claude" / "sessions").glob("*.json"):
         try:
             run = sync.read(path)
         except (FileNotFoundError, ValueError):
             continue  # It ended, or is being written this moment.
-        busy = run.get("entrypoint") == "claude-desktop" and run.get("status") == "busy"
-        if busy and (run.get("statusUpdatedAt") or 0) / 1000 > time.time() - DAY:
-            found.add(run.get("hostSessionId"))
+        if run.get("entrypoint") == "claude-desktop" and run.get("status") == "busy":
+            found[run.get("hostSessionId")] = (run.get("statusUpdatedAt") or 0) / 1000
+    return found
+
+
+def left_undone(profile, running):
+    """The chats that a switch, a restart, a crash or a usage limit stopped in the past day, going by their histories: an
+    open turn, a limit stop as the last answer, or a background job that never ended."""
+    since = time.time() - DAY
+    found = {chat for chat, began in running.items() if began > since}  # One of these may have no history yet.
+    for chat, lines in recent_lines(profile, since):
+        row = sync.read(chat_list(profile) / f"{chat}.json")
+        began = max(running.get(chat, 0), (row.get("turnOpenAt") or 0) / 1000)
+        finished, limited, jobs = 0, False, set()
+        for at, entry in entries(lines, b'"type":"assistant"', b'"toolUseResult"', b"<task-notification>"):
+            result = entry.get("toolUseResult")
+            if entry["type"] == "assistant" and not entry.get("isSidechain"):
+                limited = bool(limit_reset(entry)) and at > since
+                if entry["message"].get("stop_reason") not in (None, "tool_use") and not entry.get("isApiErrorMessage"):
+                    finished = at
+            elif isinstance(result, dict) and at > since:
+                jobs.add(result.get("backgroundTaskId"))
+                jobs.add(result.get("agentId") if result.get("status") == "async_launched" else None)
+                jobs.discard(result.get("task_id"))  # Stopped on purpose.
+            if result is None:
+                jobs -= set(JOB_ENDED.findall(json.dumps(entry)))
+        found.discard(chat)
+        if limited or jobs - {None} or began > max(since, finished):
+            found.add(chat)
     return found
 
 
@@ -220,16 +259,15 @@ def carry_chats(state, leaving, target):
     sync.write(actions)
     state.pop("stamps", None)  # The next full pass looks at every account again.
     hand_over_work(leaving, target)
-    continue_after_limit(leaving, target)
 
 
-def mark_work(profile, working):
-    """Put Claude's own marks on the chats that closing it cut off, and on those with Remote Control on, where it did not
-    get to them itself. Claude still checks each: that the last turn was cut off, and that Remote Control is allowed."""
+def mark_work(profile, undone):
+    """Put Claude's own marks on the chats left undone, and on those with Remote Control on, where it did not get to them
+    itself. Claude picks up every chat marked as undone; whether Remote Control is allowed it still checks."""
     now = int(time.time() * 1000)
     for path in chat_list(profile).glob("local_*.json"):
         row, marks = sync.read(path), {}
-        if path.stem in working and not row.get("interruptedByQuitAt"):
+        if path.stem in undone and not row.get("interruptedByQuitAt"):
             marks = {"interruptedByQuitAt": now, "interruptedAwaitingPerson": False}
         if sync.remote_on(row) and (row.get("lastActivityAt") or 0) > now - WEEK * 1000:
             marks[REMOTE] = {"at": now, "accountId": profile.account}
@@ -259,21 +297,6 @@ def hand_over_work(leaving, target):
         sync.save(path, {k: v for k, v in row.items() if k not in ("interruptedByQuitAt", "turnOpenAt", REMOTE)})
 
 
-def continue_after_limit(leaving, target):
-    """Claude can continue a chat that a usage limit stopped once the limit resets, and keeps a record of each in its
-    settings. Write that record, due now, for the chats stopped in the past day, unless the person turned this off."""
-    since = time.time() - DAY
-    last = {chat: (at, resets) for chat, at, resets in recent_turns(leaving, since)}
-    stopped = [chat for chat, (at, resets) in last.items() if resets and at > since]
-    file = target.root / SETTINGS
-    settings = sync.read(file) if file.exists() else {}
-    choices = settings.setdefault("preferences", {}).setdefault("epitaxyPrefs", {})
-    if stopped and choices.get(f"autoResumeRateLimitOptIn.{target.account}") is not False:
-        due = {"resetsAt": int(time.time()), "attempt": 0, "optedIn": True, "armed": True}
-        choices.setdefault(f"autoResumeRateLimit.{target.account}", {}).update(dict.fromkeys(stopped, due))
-        sync.save(file, settings)
-
-
 def follow_moved_folders(target, profiles):
     """Chats started without a folder live in Claude's data folder, which Claude on Windows has moved. Only the account
     whose folder it was knows that; correct the paths for the others, or they could not open those chats."""
@@ -289,10 +312,10 @@ def follow_moved_folders(target, profiles):
             sync.save(path, row | moved)
 
 
-def bring_chats(system, state_dir, source, target, working, say):
+def bring_chats(system, state_dir, source, target, running, say):
     """With Claude closed, bring the target's chat list up to date. After a restart Claude opens on Main by itself, so the
     account opened by the last switch (before any switch, Main) can hold newer chats than the one just on screen; its
-    list comes over first. working: the chats that closing Claude cut off."""
+    list comes over first. running: the chats Claude was working on when it was closed."""
     state_file = state_dir / "state.json"
     state = sync.read(state_file) if state_file.exists() else {"logins": [], "seen": {}}
     profiles = system.data_folders()
@@ -307,10 +330,11 @@ def bring_chats(system, state_dir, source, target, working, say):
     for profile in stops:
         chat_list(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
     if source in stops:
-        mark_work(source, working)
-        working = working - {name.removesuffix(".json") for name in written(source)}  # Those have their marks now.
+        mark_work(source, left_undone(source, running))
     if last in stops and (source is None or last.root != source.root):
-        mark_work(last, working)
+        marked = {path.stem for path in chat_list(source).glob("local_*.json") if cut_off_at(sync.read(path))} \
+            if source in stops else set()
+        mark_work(last, left_undone(last, running) - marked)
     for leaving, following in zip(stops, stops[1:]):
         if leaving.root != following.root:
             carry_chats(state, leaving, following)
@@ -330,14 +354,14 @@ def newest(system):
 def switch(system, state_dir, target, source, say):
     """Close Claude, bring the target's chats up to date, and open Claude on it. source: the account just on screen."""
     with no_other_copy(system, state_dir, say):
-        working = working_chats()
+        running = running_since()
         for profile in system.data_folders():
             if profile.running:
                 say(f"Closing Claude on {account_name(profile)}…{system.QUIT_TIP}")
                 if not system.quit(profile):
                     raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
         try:
-            bring_chats(system, state_dir, source, target, working, say)
+            bring_chats(system, state_dir, source, target, running, say)
         except Exception:
             system.open(source or target)  # Never leave the person with Claude closed.
             raise
