@@ -41,6 +41,7 @@ import sync_claude_chats as sync  # noqa: E402
 SETTINGS = "claude_desktop_config.json"
 USAGE = "usage.json"
 ASKED = "asked.json"  # What --ask leaves for the open window.
+ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
 HOLD = "hold.json"  # What --hold leaves for it.
 HOLD_LONGEST = 240  # Minutes. A forgotten hold must not keep the chats stopped all night.
 SHARED = "Claude Accounts"  # The folder in a cloud drive through which the person's computers see each other.
@@ -48,10 +49,11 @@ DAY = 86400
 WEEK = 7 * DAY
 TAIL = 8 * 1024 * 1024  # How much of the end of each chat is searched for limit stops and unfinished work.
 JOB_ENDED = re.compile(r"<task-id>([^<]+)</task-id>(?=(?:(?!</task-notification>).)*?<status>)")  # One notice can list several.
-LOCK_WAIT = 3 * 60  # How long a switch waits for a scheduled chat copy to finish.
+LOCK_WAIT = 6 * 60  # How long a switch waits for a scheduled chat copy, which Windows ends after five minutes.
 OPEN_WAIT = 180  # How long the tryout gives Claude to open.
 START_WAIT = 20  # After a restart: time for the desktop, and a Claude that starts by itself, to come up.
 LOOK = 60  # How often the open window looks whether to switch by itself.
+LATE_ANSWERS = 60
 RECENT = 15 * 60  # What each look reads: the chats used in the last while. The first one reads a week.
 COUNTDOWN = 60  # How long the person can still say "Not now".
 REST = 5 * 60  # Between two switches by itself, so that trouble never turns into a burst of restarts.
@@ -145,11 +147,18 @@ def limit_reset(answer):
 
 
 def recent_turns(profile, since):
-    """(time, reset time or None) for each recent answer in this account's chats; a reset time marks a usage-limit stop."""
+    """(time, reset time or None) for each recent answer in this account's chats. With a reset time it is a usage-limit
+    stop; without one, the account still answered something that was asked at that time."""
     for _, lines in recent_lines(profile, since):
-        for at, entry in entries(lines, b'"type":"assistant"'):
-            if entry["type"] == "assistant" and (limit_reset(entry) or not entry.get("isApiErrorMessage")):
-                yield at, limit_reset(entry)
+        asked = 0  # An answer already under way when the limit came says nothing about the usage left since.
+        for at, entry in entries(lines, b'"type":"assistant"', b'"type":"user"'):
+            if entry["type"] == "user":
+                asked = at
+            elif entry["type"] == "assistant":
+                if limit_reset(entry):
+                    yield at, limit_reset(entry)
+                elif not entry.get("isApiErrorMessage") and entry["message"].get("model") != "<synthetic>":
+                    yield asked, None
 
 
 def together(one, other):
@@ -196,7 +205,8 @@ def read_usage(records):
         seen, percent = row.get("used", (None, None))
         if seen and seen < max(now - WEEK, (week or 0) - WEEK):
             seen = percent = None  # From an earlier week.
-        out = resets > now and stopped > row.get("answered", 0)
+        # For a moment after a limit stop, Claude may still answer another chat.
+        out = resets > now and stopped > row.get("answered", 0) - LATE_ANSWERS
         usage[account] = Usage(resets if out else None, percent, seen, week)
     return usage
 
@@ -317,11 +327,13 @@ def next_move(system, state_dir, since):
 
 def ask(state_dir, name):
     """Leave word for the open window: switch to this account, or without a name, come to the front."""
-    sync.save(state_dir / ASKED, {"name": name})
+    sync.save(state_dir / ASKED, {"name": name, "at": time.time()})
 
 
 def hold(state_dir, minutes):
     """Have the window make no switch by itself for this long; returns until when. An earlier, longer hold stays."""
+    if minutes < 1:
+        raise sync.Unsure("Give the number of minutes, 1 or more. A hold ends by itself.")
     until = max(held_until(state_dir), time.time() + 60 * min(minutes, HOLD_LONGEST))
     sync.save(state_dir / HOLD, {"until": until})
     return until
@@ -839,12 +851,14 @@ class Window:
         """Do what --ask left for this window."""
         file = self.state_dir / ASKED
         if file.exists():
-            name = sync.read(file)["name"]
+            asked = sync.read(file)
             file.unlink()
+            if time.time() - asked["at"] > ASK_AGE:
+                return  # Meant for a window that has closed since.
             self.top.deiconify()
             self.top.lift()
-            if name:
-                self.go(name)
+            if asked["name"]:
+                self.go(asked["name"])
 
     def look(self, say):
         plan, usage, computers = next_move(self.system, self.state_dir, time.time() - RECENT)
@@ -934,7 +948,7 @@ def main():
                     raise sync.Unsure("The switcher is not open on this computer. Open Switch Claude Account first.")
             ask(state_dir, name)
             print(f"Asked. The switcher closes Claude and opens it on {name} within a minute.")
-        elif args.hold:
+        elif args.hold is not None:
             print(f"No switch by itself before {clock(hold(state_dir, args.hold))}. The person can still press Switch.")
         elif args.share:
             (Path(args.share).expanduser().resolve(strict=True) / SHARED).mkdir(exist_ok=True)
