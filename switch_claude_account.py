@@ -46,7 +46,8 @@ ADDED = "added.json"  # When "Add account" had a second Claude open.
 GIVEN_NAME = "switcher-name.txt"  # In an account's folder: the name to show for it, if not the folder's.
 ASKED = "asked.json"  # What --ask leaves for the open window.
 ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
-STARTUP = "startup.json"  # {"stopped": why this computer gets no startup entry any more, or None}
+STARTUP = "startup.json"  # {"stopped": why this computer gets no startup entry any more, or None; "notice": True}
+SWITCHED = "switched.json"  # When the switcher last opened Claude, for the notice to the chats: {"at", "from", "to"}.
 HOLD = "hold.json"  # What --hold leaves for it.
 RESERVE = "reserve.json"  # {account id: [at, whether it is in reserve]}
 HOLD_LONGEST = 240  # Minutes. A forgotten hold must not keep the chats stopped all night.
@@ -696,8 +697,10 @@ def switch(system, state_dir, target, source, say):
     """Close Claude, bring the target's chats up to date, and open Claude on it. source: the account just on screen."""
     with no_other_copy(system, state_dir, say):
         running = running_since()
+        left = source or target
         for profile in system.data_folders():
             if profile.running:
+                left = profile
                 say(f"Closing Claude on {account_name(profile)}…")
                 if not system.quit(profile):
                     raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
@@ -707,6 +710,7 @@ def switch(system, state_dir, target, source, say):
             system.open(source or target)  # Never leave the person with Claude closed.
             raise
         say(f"Opening Claude on {account_name(target)}…")
+        sync.save(state_dir / SWITCHED, {"at": time.time(), "from": account_name(left), "to": account_name(target)})
         try:
             system.open(target)
         except OSError as e:
@@ -785,6 +789,19 @@ def remote_missing(system, target, since):
     return [sync.read(file).get("title") or "an untitled chat" for file in files if file.is_file()]
 
 
+def will_ask_again(profile):
+    """What to tell the person if chats that skip permission prompts will ask on this account. The switcher brings each
+    chat's mode along, but skipping prompts has to be allowed once on each account, and only the person does that."""
+    settings = profile.root / SETTINGS
+    allowed = sync.read(settings).get("preferences", {}).get("bypassPermissionsOptInByAccount", {}) if settings.exists() else {}
+    chats = [sync.read(path) for path in chat_list(profile).glob("local_*.json")]
+    count = sum(chat.get("permissionMode") == "bypassPermissions" and not chat.get("isArchived") for chat in chats)
+    if not count or allowed.get(profile.account):
+        return ""
+    return (f" Chats set to skip permission prompts ({count}) will ask on {account_name(profile)}, and wait for you, until "
+            "you allow it there: in one of them, choose Bypass permissions in the mode menu.")
+
+
 def go(system, state_dir, name, say, chosen=None):
     """chosen: the choice of another computer, [at, account], if this one only follows it."""
     target = find(system, name)
@@ -800,7 +817,7 @@ def go(system, state_dir, name, say, chosen=None):
     if not settle(system, name, say):
         raise sync.Unsure(f"Claude is not settling on {name}. If it has closed, press Switch to open it again.")
     say(f"Claude is ready on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
-        "within a few minutes. If one does not, open it and type: continue")
+        "within a few minutes. If one does not, open it and type: continue" + will_ask_again(target))
     missing = remote_missing(system, target, begun)
     if missing:
         say(f"Claude is ready on {name}, but Remote Control did not come back on for: {', '.join(missing)}. Turn it on in "
@@ -915,8 +932,65 @@ def survive_restarts(system, state_dir):
         stopped = f"This computer refused the switcher's startup entry ({e}), so it is not tried again."
     if stopped:
         stopped += " After a restart, open the switcher yourself."
-    sync.save(file, {"stopped": stopped})
+    sync.save(file, known | {"stopped": stopped})
     return [stopped] if stopped else []
+
+
+# What the chats are told ---------------------------------------------------------------------------------------------
+
+def tell_chats(state_dir):
+    """Have Claude Code run --woken when it opens a chat again: a SessionStart hook in the person's own settings, which is
+    Claude's documented way to give a chat a note. Added once; if the person takes it out, it stays out."""
+    file, settings_file = state_dir / STARTUP, Path.home() / ".claude" / "settings.json"
+    known = sync.read(file) if file.exists() else {}
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")  # The other one cannot answer.
+    hook = {"type": "command", "command": str(python), "args": ["-I", str(Path(__file__).resolve()), "--woken"],
+            "timeout": 20}
+    settings = sync.read(settings_file) if settings_file.exists() else {}
+    groups = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
+    ours = [g for g in groups if any("--woken" in h.get("args", ()) for h in g.get("hooks", ()))]
+    if known.get("notice") and not ours or ours == [{"matcher": "resume", "hooks": [hook]}]:
+        return
+    groups[:] = [g for g in groups if g not in ours] + [{"matcher": "resume", "hooks": [hook]}]
+    settings_file.parent.mkdir(exist_ok=True)
+    sync.save(settings_file, settings, indent=2)
+    sync.save(file, known | {"notice": True})
+
+
+def answered_since(history, at):
+    """Whether Claude has answered in this chat since then."""
+    with sync.open_source(history) as source:
+        source.seek(max(0, history.stat().st_size - TAIL))
+        lines = source.read().split(b"\n")
+    return any(when > at and entry["type"] == "assistant" and entry["message"].get("model") != "<synthetic>"
+               for when, entry in entries(lines, b'"type":"assistant"'))
+
+
+def woken(state_dir, chat):
+    """What a chat needs to know when Claude opens it for the first time since the switcher closed it, or None."""
+    file = state_dir / SWITCHED
+    if not file.exists():
+        return None
+    switched, history = sync.read(file), Path(chat["transcript_path"])
+    if history.is_file() and answered_since(history, switched["at"]):
+        return None
+    moved = (f"on the account {switched['to']}" if switched["from"] == switched["to"] else
+             f"and moved it from the account {switched['from']} to {switched['to']}")
+    title = f'"{chat["session_title"]}", ' if chat.get("session_title") else ""
+    return (f"The account switcher closed Claude on this computer and opened it again at {clock(switched['at'])}, {moved}. "
+            "This chat goes on as before, but commands and agents it had running in the background have ended.\n"
+            "Were you working with other chats? Their names and addresses may have changed, and so may yours, even on the "
+            "same account. Several chats can show the same name. So:\n"
+            "- Before you write to one, list the chats again; do not use an address from before.\n"
+            "- Ask it who it is and what you were working on together, and rely on it only once that fits. Do the same "
+            "when a chat you do not recognize writes to you.\n"
+            "- Write to those who expect something from you, so that they have your new address. Say who you are: "
+            f"{title}chat id {chat['session_id'][:8]} on {platform.node().split('.')[0]}. That id does not change.\n"
+            "- A chat on this same computer keeps its local_ id, which goes on working.\n"
+            "- A message to a chat in another permission mode can be held back unseen. If one does not answer, tell the "
+            "person instead of waiting.")
 
 
 def count_down(plan, held, say):
@@ -1205,11 +1279,16 @@ def main():
     choice.add_argument("--try", dest="try_out", action="store_true",
                         help="check with two throwaway accounts that switching works here; your own Claude stays open")
     choice.add_argument("--after-restart", action="store_true", help=argparse.SUPPRESS)  # At sign-in.
+    choice.add_argument("--woken", action="store_true", help=argparse.SUPPRESS)  # Claude Code runs it for each chat.
     args = parser.parse_args()
     state_dir = system.state_dir
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        if args.try_out:
+        if args.woken:
+            note = woken(state_dir, json.loads(sys.stdin.buffer.read()))
+            if note:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": note}}))
+        elif args.try_out:
             try_out(system, lambda text: print(text, flush=True))
         elif args.list:
             _, usage, computers = next_move(system, state_dir, time.time() - WEEK)
@@ -1246,7 +1325,12 @@ def main():
                 if not first:
                     ask(state_dir, None)  # It is open already; that one comes to the front.
                     return
-                Window(system, state_dir, args.after_restart, survive_restarts(system, state_dir)).top.mainloop()
+                trouble = survive_restarts(system, state_dir)
+                try:
+                    tell_chats(state_dir)
+                except (OSError, ValueError, sync.Unsure) as e:
+                    trouble.append(f"Chats are not told about a switch: Claude's settings.json could not be changed ({e}).")
+                Window(system, state_dir, args.after_restart, trouble).top.mainloop()
     except sync.Unsure as e:
         sys.exit(f"FAILED: {e}" if args.try_out else str(e))
 

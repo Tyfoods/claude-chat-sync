@@ -122,12 +122,12 @@ def read(path):
     return json.loads(source_bytes(path).decode("utf-8"))
 
 
-def save(path, record, *, new=False):
+def save(path, record, *, new=False, indent=None):
     """Publish atomically. With new=True, an entry that has appeared meanwhile is left alone (FileExistsError)."""
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".chat-index-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as out:
-            out.write(json.dumps(record).encode("ascii"))
+            out.write(json.dumps(record, indent=indent).encode("ascii"))
             out.flush()
             os.fsync(out.fileno())
         if not new:
