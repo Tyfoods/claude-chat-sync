@@ -991,7 +991,7 @@ def sync_pass(system, state_dir, apply, may_reopen, request, sidebar):
         save(state_file, state)
     if reopen:
         system.notify("Copied your chats. Reopening Claude to show them. " + SIDEBAR_NOTICE)
-        if system.quit(reopen):
+        if system.quit_if_free(reopen):
             system.open(reopen)
         else:
             system.notify(REOPEN_NOTICE)
@@ -1080,6 +1080,10 @@ class Desktop:
     def profiles(self):
         """The data folders that hold Code chats."""
         return [p for p in self.data_folders() if (p.root / "claude-code-sessions").is_dir()]
+
+    def quit_if_free(self, profile):
+        """For the background copy, which hands no work over: where Claude can ask before it stops running work, it does."""
+        return self.quit(profile)
 
 
 class Mac(Desktop):
@@ -1219,6 +1223,17 @@ class Mac(Desktop):
             os.kill(profile.pid, signal.SIGTERM)
         except ProcessLookupError:
             return True  # It has already quit.
+        return self.has_quit(profile)
+
+    def quit_if_free(self, profile):
+        """As with Cmd-Q, so Claude asks before it stops running work."""
+        subprocess.run(["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit");'
+                        f"$.NSRunningApplication.runningApplicationWithProcessIdentifier({profile.pid}).terminate"],
+                       check=True, stdout=subprocess.DEVNULL)
+        return self.has_quit(profile)
+
+    @staticmethod
+    def has_quit(profile):
         deadline = time.monotonic() + QUIT_WAIT
         while subprocess.run(["ps", "-p", str(profile.pid)], capture_output=True).returncode == 0:
             if time.monotonic() > deadline:
