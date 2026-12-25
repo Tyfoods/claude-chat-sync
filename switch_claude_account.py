@@ -43,13 +43,17 @@ import sync_claude_chats as sync  # noqa: E402
 SETTINGS = "claude_desktop_config.json"
 USAGE = "usage.json"
 ADDED = "added.json"  # When "Add account" had a second Claude open.
-GIVEN_NAME = "switcher-name.txt"  # In an account's folder: the name to show for it, if not the folder's.
+SHOWN_NAME = "switcher-name.txt"  # In an account's folder: the name it is shown under, and on a second line its account id.
+UNNAMED = "Unnamed account"  # Until its email address is known.
+NAMES = "names.json"  # {account id: [at, the name the person gave it, or ""]}
+EMAILS = "emails.json"  # {account id: [at, its email address]}
 ASKED = "asked.json"  # What --ask leaves for the open window.
 ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
 STARTUP = "startup.json"  # {"stopped": why this computer gets no startup entry any more, or None; "notice": True}
 SWITCHED = "switched.json"  # When the switcher last opened Claude, for the notice to the chats: {"at", "from", "to"}.
 HOLD = "hold.json"  # What --hold leaves for it.
 RESERVE = "reserve.json"  # {account id: [at, whether it is in reserve]}
+TRAVELS = {"reserved": RESERVE, "names": NAMES, "emails": EMAILS}  # What linked computers share about each account.
 HOLD_LONGEST = 240  # Minutes. A forgotten hold must not keep the chats stopped all night.
 SHARED = "Claude Accounts"  # The folder in a cloud drive through which the person's computers see each other.
 DAY = 86400
@@ -88,49 +92,108 @@ class Blocked(sync.Unsure):
 
 
 def account_name(profile):
-    """The name given with --rename, else that of its folder, which stays as it is: chats remember their folder's path."""
-    given = profile.root / GIVEN_NAME
-    if given.exists():
-        return given.read_text(encoding="utf-8")
-    return profile.root.name.removeprefix("Claude-").replace("-", " ") if profile.added else "Main"
+    """The name an account is shown under. name_accounts() keeps it in the account's folder."""
+    file = profile.root / SHOWN_NAME
+    name, _, account = file.read_text(encoding="utf-8").partition("\n") if file.exists() else ("", "", "")
+    if name and account in ("", profile.account):
+        return name
+    # Without the file it is a folder from before; with another account's name in it, somebody signed in by hand.
+    return profile.root.name.removeprefix("Claude-").replace("-", " ") if profile.added and not name else UNNAMED
+
+
+def known_name(state_dir, account):
+    """The name the person gave an account, else its email address, else ""."""
+    return marks(state_dir, NAMES).get(account, [0, ""])[1] or marks(state_dir, EMAILS).get(account, [0, ""])[1]
+
+
+def name_accounts(system, state_dir):
+    """Have each account shown under the same name on all linked computers, whatever folder it is in."""
+    profiles, taken = system.data_folders(), set()
+    for profile in profiles:
+        file = profile.root / SHOWN_NAME
+        typed = file.read_text(encoding="utf-8") if file.exists() else ""
+        if profile.account and typed and "\n" not in typed:  # What the person typed at "Add account".
+            kind = EMAILS if "@" in typed else NAMES
+            if profile.account not in marks(state_dir, kind):
+                set_mark(state_dir, kind, profile.account, typed)
+    learn_emails(state_dir, {p.account for p in profiles if p.account})
+    for profile in profiles:
+        shown = name = known_name(state_dir, profile.account) or account_name(profile)
+        while shown.lower() in taken:  # The same account in two folders, for example.
+            shown = f"{name} ({len(taken) + 1})"
+        taken.add(shown.lower())
+        if profile.account and shown != account_name(profile):
+            (profile.root / SHOWN_NAME).write_text(f"{shown}\n{profile.account}", encoding="utf-8")
+
+
+def learn_emails(state_dir, accounts):
+    """Claude Code notes the email address of the account it last signed in to, and keeps older copies of that note."""
+    missing, home = accounts - set(marks(state_dir, EMAILS)), Path.home()
+    if missing:
+        for file in (home / ".claude.json", home / ".claude.json.backup", *(home / ".claude/backups").glob(".claude.json.*")):
+            try:
+                signed_in_as = sync.read(file).get("oauthAccount") or {}
+            except (OSError, ValueError, sync.Unsure):
+                continue  # Not there, or being written.
+            learn_email(state_dir, signed_in_as.get("accountUuid"), signed_in_as.get("emailAddress"))
+
+
+def learn_email(state_dir, account, email):
+    if account and email and marks(state_dir, EMAILS).get(account, [0, ""])[1] != email:
+        set_mark(state_dir, EMAILS, account, email)
 
 
 def folder_name(name):
-    folder = "-".join(name.split())
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", folder) or folder.lower() in ("main", "3p"):
-        raise sync.Unsure("Use letters, numbers and spaces for the name, up to 40, and not \"Main\".")
+    folder = "-".join(re.findall(r"[A-Za-z0-9]+", name))[:40].strip("-")
+    if not folder or folder.lower() == "3p":
+        raise sync.Unsure("Type the account's email address, or any name with letters or numbers.")
     return folder
 
 
 def find(system, name):
-    for profile in system.data_folders():
-        if account_name(profile).lower() == " ".join(name.replace("-", " ").split()).lower():
-            return profile
-    raise sync.Unsure(f"There is no account named {name}.")
+    """The account with this name. A part of the name will do if only one account has it."""
+    asked, profiles = " ".join(name.split()).lower(), system.data_folders()
+    found = ([p for p in profiles if account_name(p).lower() == asked]
+             or [p for p in profiles if asked and asked in account_name(p).lower()])
+    if len(found) != 1:
+        raise sync.Unsure(f"There {'is no account' if not found else 'are several accounts'} named {name}.")
+    return found[0]
 
 
-def rename(system, name, new):
-    profile, new = find(system, name), folder_name(new).replace("-", " ")
-    if any(account_name(p).lower() == new.lower() and p.root != profile.root for p in system.data_folders()):
+def again(system, profile):
+    """The same account as it is now."""
+    return next(p for p in system.data_folders() if p.root == profile.root)
+
+
+def rename(system, state_dir, name, new):
+    """Show an account under another name, on all linked computers; with new="" under its email address."""
+    profile, new = find(system, name), " ".join(new.split())[:60]
+    if not profile.account:
+        raise sync.Unsure(f"Nobody has signed in to {name} yet.")
+    if any(account_name(p).lower() == new.lower() and p.account != profile.account for p in system.data_folders()):
         raise sync.Unsure(f"There already is an account named {new}.")
-    (profile.root / GIVEN_NAME).write_text(new, encoding="utf-8")
-    return new
+    if not new and profile.account not in marks(state_dir, EMAILS):
+        raise sync.Unsure("Its email address is not known yet. It is learned when a chat is opened on that account.")
+    set_mark(state_dir, NAMES, profile.account, new)
+    name_accounts(system, state_dir)
+    return account_name(again(system, profile))
 
 
-def reserve_marks(state_dir):
-    file = state_dir / RESERVE
+def marks(state_dir, kind):
+    """What the person chose for each account, or what is known about it: {account id: [at, value]}."""
+    file = state_dir / kind
     return sync.read(file) if file.exists() else {}
+
+
+def set_mark(state_dir, kind, account, value):
+    """The later mark counts, also over one from another computer whose clock is ahead."""
+    known = marks(state_dir, kind)
+    sync.save(state_dir / kind, known | {account: [max(time.time(), known.get(account, [0])[0] + 1), value]})
 
 
 def in_reserve(state_dir):
     """The ids of the accounts in reserve."""
-    return {account for account, (_, reserved) in reserve_marks(state_dir).items() if reserved}
-
-
-def set_reserve(state_dir, account, reserved):
-    """The later mark counts, also over one from another computer whose clock is ahead."""
-    marks = reserve_marks(state_dir)
-    sync.save(state_dir / RESERVE, marks | {account: [max(time.time(), marks.get(account, [0])[0] + 1), reserved]})
+    return {account for account, (_, reserved) in marks(state_dir, RESERVE).items() if reserved}
 
 
 def reserve(system, state_dir, name):
@@ -141,7 +204,7 @@ def reserve(system, state_dir, name):
     left_alone = in_reserve(state_dir) | {account}
     if all(p.account in left_alone for p in system.data_folders() if signed_in(p)):
         raise sync.Unsure("This is the only account left to use here. Add another one, or press Use on one, first.")
-    set_reserve(state_dir, account, True)
+    set_mark(state_dir, RESERVE, account, True)
 
 
 def refuse_reserved(system, state_dir, name):
@@ -320,6 +383,12 @@ def clock(at):
     return time.strftime("%a " if abs(at - time.time()) < 6 * DAY else "%b %d, ", then) + text
 
 
+def with_email(profile, state_dir, text):
+    """The email address goes first, unless the account is shown under it anyway."""
+    email = marks(state_dir, EMAILS).get(profile.account, [0, ""])[1]
+    return f"{email}  ·  {text}" if email and email.lower() not in account_name(profile).lower() else text
+
+
 def status(profile, usage, reserved=()):
     if not signed_in(profile):
         return "Not signed in yet"
@@ -350,14 +419,17 @@ def next_account(profiles, current, usage, failed, reserved=()):
                 and not usage.get(p.account, Usage()).out_until), key=order, default=None)
 
 
-def nobody_left(profiles, usage, reserved=()):
-    """Why Claude stays on an account that is out of usage, or None if it is not out or another one can take over."""
-    current = next((p for p in profiles if p.running and signed_in(p)), None)
-    out_until = current and usage.get(current.account, Usage()).out_until
-    if not out_until or next_account(profiles, current, usage, {}, reserved):
+def standstill(profiles, usage, reserved=()):
+    """Why nothing is switched by itself although it may be needed, or None."""
+    now_open = [p for p in profiles if p.running and p.pid and signed_in(p)]
+    if len(now_open) > 1:
+        return (f"Two Claudes are open, on {' and '.join(map(account_name, now_open))}, so nothing is switched by itself. "
+                "Close the one you do not need.")
+    out_until = now_open and usage.get(now_open[0].account, Usage()).out_until
+    if not out_until or next_account(profiles, now_open[0], usage, {}, reserved):
         return None
     waiting = [account_name(p) for p in profiles if not signed_in(p) and p.account not in reserved]
-    return (f"{account_name(current)} is out of usage until {clock(out_until)}, and no other account can take over yet."
+    return (f"{account_name(now_open[0])} is out of usage until {clock(out_until)}, and no other account can take over yet."
             + (f" Press Sign in for: {', '.join(waiting)}." if waiting else ""))
 
 
@@ -383,8 +455,8 @@ def shared_folder():
 
 class Computers:
     """What each of the person's computers tells the others, in a file of its own: the account it is on, the last choice of
-    an account as [at, account], what it knows about usage, and the accounts in reserve. This computer keeps its own
-    copy, so that trouble with the shared folder only means that the others are not seen for a while."""
+    an account as [at, account], what it knows about usage, and what TRAVELS names. This computer keeps its own copy, so
+    that trouble with the shared folder only means that the others are not seen for a while."""
 
     def __init__(self, state_dir):
         self.state_dir = state_dir
@@ -401,20 +473,22 @@ class Computers:
                 other = sync.read(path)
                 at, account = other["chosen"]
                 read_usage(together(other["usage"], {}))  # Damaged numbers show here.
-                other["reserved"] = {account: [float(when), bool(reserved)]
-                                     for account, (when, reserved) in other.get("reserved", {}).items()}
+                for key in TRAVELS:
+                    other[key] = {account: [float(when), value] for account, (when, value) in other.get(key, {}).items()
+                                  if isinstance(value, bool if key == "reserved" else str)}
                 if other["computer"] != self.name and max(at, other["at"]) < time.time() + DAY:
                     self.others.append(other)
             except Exception:  # Half synced, or damaged: that computer is seen again with its next note.
                 continue
         # Kept here too: an account stays in reserve while the computer that said so cannot be reached.
-        mine = reserve_marks(state_dir)
-        marks = dict(mine)
-        for other in self.others:
-            for account, mark in other["reserved"].items():
-                marks[account] = max(mark, marks.get(account, [0]))
-        if marks != mine:
-            sync.save(state_dir / RESERVE, marks)
+        for key, kind in TRAVELS.items():
+            mine = marks(state_dir, kind)
+            newest = dict(mine)
+            for other in self.others:
+                for account, mark in other[key].items():
+                    newest[account] = max(mark, newest.get(account, [0]))
+            if newest != mine:
+                sync.save(state_dir / kind, newest)
 
     def usage(self, records):
         for other in self.others:
@@ -424,7 +498,7 @@ class Computers:
     def tell(self, current, records, chosen=None):
         """Write this computer's note, if it says something new or is ten minutes old."""
         news = self.mine | {"usage": records, "chosen": chosen or self.mine["chosen"],
-                            "reserved": reserve_marks(self.state_dir)}
+                            **{key: marks(self.state_dir, kind) for key, kind in TRAVELS.items()}}
         if current:
             news |= {"account": current.account, "name": account_name(current)}
         if news != self.mine or time.time() - self.mine.get("at", 0) > 600:
@@ -452,7 +526,8 @@ class Computers:
         names = {p.account: account_name(p) for p in profiles if p.account}
         for other in self.others:
             account = other.get("account")
-            yield (f"{other['computer']}: on {names.get(account) or other.get('name', 'no account')}"
+            name = names.get(account) or known_name(self.state_dir, account) or other.get("name", "no account")
+            yield (f"{other['computer']}: on {name}"
                    f"{'' if account in names or not account else ' (not signed in here)'}, seen {clock(other['at'])}")
         if self.trouble:
             yield f"The folder that links your computers cannot be used right now: {self.trouble}"
@@ -469,6 +544,7 @@ def next_move(system, state_dir, since, held=(), failed=None):
     """(the switch to make now without being asked, or None; usage; the other computers). held: the switches the person
     said "Not now" to, and those that went wrong too often."""
     computers = Computers(state_dir)
+    name_accounts(system, state_dir)
     records = computers.usage(record_usage(system, state_dir, since))
     usage, profiles = read_usage(records), system.data_folders()
     running = [p for p in profiles if p.running and signed_in(p)]
@@ -717,13 +793,14 @@ def switch(system, state_dir, target, source, say):
             raise Blocked(f"This computer did not let Claude open ({e}).") from e
 
 
-def add(system, name):
-    """Make the data folder for another account, with your app settings but no sign-in."""
-    folder = folder_name(name)
-    root = system.new_folder(folder)
-    known = next((p for p in system.data_folders() if account_name(p).lower() == folder.replace("-", " ").lower()), None)
+def add(system, typed):
+    """Make the data folder for another account, with your app settings but no sign-in. typed: its email address, or a
+    name for it."""
+    typed = " ".join(typed.split())[:60]
+    known = next((p for p in system.data_folders() if account_name(p).lower() == typed.lower()), None)
     if known:
         return known
+    root = system.new_folder(folder_name(typed))
     if not root.exists():
         root.mkdir(mode=0o700, parents=True)
         main = next((p.root for p in system.data_folders() if not p.added and (p.root / SETTINGS).exists()), None)
@@ -733,7 +810,10 @@ def add(system, name):
             settings["preferences"] = {k: v for k, v in settings.get("preferences", {}).items()
                                        if not k.startswith("bypassPermissions")}
             sync.save(root / SETTINGS, settings, new=True)
-    return find(system, name)
+    profile = next(p for p in system.data_folders() if p.root == root)
+    if not profile.account:
+        (root / SHOWN_NAME).write_text(typed, encoding="utf-8")
+    return profile
 
 
 def ran_once(profile):
@@ -750,7 +830,7 @@ def sign_in(system, target, say):
     say(f"Sign in to {name} in the new Claude window. " + system.SIGN_IN_TIP
         + " Your other Claude keeps working. The new window closes by itself once you are signed in.")
     deadline = time.monotonic() + SIGN_IN_WAIT
-    while not signed_in(target := find(system, name)):
+    while not signed_in(target := again(system, target)):
         if time.monotonic() > deadline:
             raise sync.Unsure(f"Still not signed in to {name}. Press Sign in to try again.")
         time.sleep(2)
@@ -759,18 +839,18 @@ def sign_in(system, target, say):
     deadline = time.monotonic() + system.FIRST_RUN_WAIT
     while not ran_once(target) and time.monotonic() < deadline:
         time.sleep(3)  # Closed before this is done, Claude would freeze on it in the middle of the first switch.
-    if not system.quit(find(system, name)):
+    if not system.quit(again(system, target)):
         raise sync.Unsure(f"You are signed in to {name}. Close its window yourself.")
     say(f"{name} is ready. Press Switch when you want to move to it.")
 
 
-def settle(system, name, say):
+def settle(system, target, say):
     """Wait until Claude has started and stopped freezing, so the person knows when to click in it. True if it did."""
-    say(f"Claude is starting on {name}. " + system.SETTLE_TIP)
+    say(f"Claude is starting on {account_name(target)}. " + system.SETTLE_TIP)
     opened = calm = time.monotonic()
     while time.monotonic() < opened + OPEN_WAIT + system.SETTLE:
         time.sleep(3)
-        profile = find(system, name)
+        profile = again(system, target)
         if not profile.pid or system.frozen(profile.pid):
             calm = time.monotonic()
         elif time.monotonic() > max(opened + system.SETTLE, calm + 30):
@@ -805,6 +885,7 @@ def will_ask_again(profile):
 def go(system, state_dir, name, say, chosen=None):
     """chosen: the choice of another computer, [at, account], if this one only follows it."""
     target = find(system, name)
+    name = account_name(target)
     if not signed_in(target):
         with signing_in_beside(state_dir):
             sign_in(system, target, say)
@@ -814,7 +895,7 @@ def go(system, state_dir, name, say, chosen=None):
     switch(system, state_dir, target, newest(system, state_dir), say)
     computers = Computers(state_dir)
     computers.tell(target, computers.mine.get("usage", {}), chosen or computers.choice(target.account))
-    if not settle(system, name, say):
+    if not settle(system, target, say):
         raise sync.Unsure(f"Claude is not settling on {name}. If it has closed, press Switch to open it again.")
     say(f"Claude is ready on {name}. Chats that were working, or had stopped at a usage limit, carry on by themselves "
         "within a few minutes. If one does not, open it and type: continue" + will_ask_again(target))
@@ -1032,6 +1113,8 @@ class Window:
         self.done, self.working, self.looking, self.usage, self.lines = queue.Queue(), False, False, {}, []
         self.plan, self.looked, self.rest_until = None, 0, 0  # plan: while it is counting down.
         self.trouble = trouble  # Lines that stay in the window.
+        self.why = None  # Why nothing is switched by itself, if the window says so.
+        self.shown = None  # What the rows were last drawn from.
         self.blocked = False  # Whether this computer stopped Claude from opening. Only the person tries again then.
         self.held, self.failed, self.tries, self.reserved = set(), {}, {}, set()
         self.read_until = time.time() - WEEK  # The chats have been read for limit stops up to here.
@@ -1043,7 +1126,8 @@ class Window:
         page.grid()
         ttk.Label(page, text="Keep this window open. When an account runs out of usage, Claude moves by itself to the "
                   "account whose week resets soonest, with the same Code chats, and they carry on there. Switch does "
-                  "the same whenever you like. An account in reserve is left alone until you press Use on it.",
+                  "the same whenever you like. An account in reserve is left alone until you press Use on it. "
+                  "Click an account's name to change it.",
                   wraplength=560).grid(sticky="w", pady=(0, 14))
         self.rows = ttk.Frame(page)
         self.rows.grid(sticky="ew")
@@ -1069,8 +1153,13 @@ class Window:
             name = account_name(profile)
             text = self.ttk.Frame(self.rows)
             text.grid(row=index, column=0, sticky="w", pady=6)
-            self.ttk.Label(text, text=name, font=("TkDefaultFont", 14, "bold")).grid(sticky="w")
-            self.ttk.Label(text, text=status(profile, self.usage, self.reserved)).grid(sticky="w")
+            title = self.ttk.Label(text, text=name, font=("TkDefaultFont", 14, "bold"))
+            title.grid(sticky="w")
+            if profile.account and not self.working:
+                title.configure(cursor="hand2")
+                title.bind("<Button-1>", lambda _, p=profile: self.rename(p))
+            self.ttk.Label(text, text=with_email(profile, self.state_dir, status(profile, self.usage, self.reserved))).grid(
+                sticky="w")
             aside = profile.account in self.reserved
             label = ("Use" if aside else "Sign in" if not signed_in(profile) else
                      "Refresh chats" if profile.running else "Switch")
@@ -1169,8 +1258,9 @@ class Window:
                                            self.held, self.failed)
         self.read_until = now
         lines = list(computers.lines(self.system.data_folders()))
-        if (usage, lines, in_reserve(self.state_dir)) != (self.usage, self.lines, self.reserved):
-            self.usage, self.lines = usage, lines
+        shown = usage, lines, in_reserve(self.state_dir), [account_name(p) for p in self.system.data_folders()]
+        if shown != self.shown:
+            self.shown, self.usage, self.lines = shown, usage, lines
             self.done.put(("draw", None))
         return plan
 
@@ -1183,8 +1273,10 @@ class Window:
                     f"{clock(wait)}. Press Switch to move now.")
             else:
                 self.done.put(("move", plan))
-        elif stuck := not plan and nobody_left(self.system.data_folders(), self.usage, in_reserve(self.state_dir)):
-            say(stuck)
+        why = None if plan else standstill(self.system.data_folders(), self.usage, in_reserve(self.state_dir))
+        if why != self.why:
+            self.why = why
+            say(why or "")
 
     def move(self, plan, say):
         if not count_down(plan, self.held, say):
@@ -1221,7 +1313,7 @@ class Window:
     def use(self, name):
         """The one way out of reserve."""
         profile = find(self.system, name)
-        set_reserve(self.state_dir, profile.account, False)
+        set_mark(self.state_dir, RESERVE, profile.account, False)
         self.held.discard((profile.account, "reserve"))
         self.looked = 0
         if profile.running:
@@ -1245,7 +1337,7 @@ class Window:
         self.work(job)
 
     def add(self):
-        name = self.simpledialog.askstring("Add account", "Name for this account, such as Work:", parent=self.top)
+        name = self.simpledialog.askstring("Add account", "Email address of the account:", parent=self.top)
         if not name:
             return
         try:
@@ -1254,6 +1346,19 @@ class Window:
             self.note.set(str(e))
             return
         self.go(account_name(profile))
+
+    def rename(self, profile):
+        name = account_name(profile)
+        new = self.simpledialog.askstring("Name of this account", "Name to show on all your linked computers. Leave it empty "
+                                          "to show the email address.", initialvalue=name, parent=self.top)
+        if new is None or new == name:
+            return
+        try:
+            rename(self.system, self.state_dir, name, new)
+        except sync.Unsure as e:
+            self.note.set(str(e))
+        self.looked = 0  # Tell the other computers now.
+        self.draw()
 
     def close(self):
         if self.working:
@@ -1268,8 +1373,9 @@ def main():
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--list", action="store_true", help="show each account and its usage")
     choice.add_argument("--switch", metavar="NAME", help="switch to this account")
-    choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
-    choice.add_argument("--rename", metavar=("NAME", "NEW"), nargs=2, help="show an account under another name")
+    choice.add_argument("--add", metavar="EMAIL", help="add an account and open it beside this one to sign in")
+    choice.add_argument("--rename", metavar=("NAME", "NEW"), nargs=2, help="show an account under another name on "
+                        "all your linked computers; NEW \"\" shows its email address")
     choice.add_argument("--reserve", metavar="NAME", help="leave this account alone on all your linked computers, "
                         "until you press Use on it in the window; an account that is only on another computer goes by its id")
     choice.add_argument("--ask", metavar="NAME", help="have the open window switch to this account; for a chat in Claude")
@@ -1284,16 +1390,22 @@ def main():
     state_dir = system.state_dir
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
+        # A chat that runs this knows the account it is on.
+        learn_email(state_dir, os.environ.get("CLAUDE_CODE_ACCOUNT_UUID"), os.environ.get("CLAUDE_CODE_USER_EMAIL"))
         if args.woken:
             note = woken(state_dir, json.loads(sys.stdin.buffer.read()))
             if note:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": note}}))
-        elif args.try_out:
+            return
+        if args.try_out:
             try_out(system, lambda text: print(text, flush=True))
-        elif args.list:
+            return
+        name_accounts(system, state_dir)
+        if args.list:
             _, usage, computers = next_move(system, state_dir, time.time() - WEEK)
             for profile in system.data_folders():
-                print(f"{account_name(profile)}: {status(profile, usage, in_reserve(state_dir))}")
+                print(f"{account_name(profile)}: "
+                      + with_email(profile, state_dir, status(profile, usage, in_reserve(state_dir))))
             print(*computers.lines(system.data_folders()), sep="\n")
         elif args.reserve:
             reserve(system, state_dir, args.reserve)
@@ -1308,7 +1420,7 @@ def main():
             ask(state_dir, name)
             print(f"Asked. The switcher closes Claude and opens it on {name} within a minute.")
         elif args.rename:
-            print(f"{args.rename[0]} is now shown as {rename(system, *args.rename)}.")
+            print(f"{args.rename[0]} is now shown as {rename(system, state_dir, *args.rename)}.")
         elif args.hold is not None:
             print(f"No switch by itself before {clock(hold(state_dir, args.hold))}. The person can still press Switch.")
         elif args.share:
