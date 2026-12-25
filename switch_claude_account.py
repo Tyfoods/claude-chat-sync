@@ -46,6 +46,7 @@ ADDED = "added.json"  # When "Add account" had a second Claude open.
 GIVEN_NAME = "switcher-name.txt"  # In an account's folder: the name to show for it, if not the folder's.
 ASKED = "asked.json"  # What --ask leaves for the open window.
 ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
+STARTUP = "startup.json"  # {"stopped": why this computer gets no startup entry any more, or None}
 HOLD = "hold.json"  # What --hold leaves for it.
 RESERVE = "reserve.json"  # {account id: [at, whether it is in reserve]}
 HOLD_LONGEST = 240  # Minutes. A forgotten hold must not keep the chats stopped all night.
@@ -78,6 +79,11 @@ REMOTE_TRY = re.compile(r"^\[?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d).*?"
 
 # Times in seconds; None where Claude has recorded nothing. week: when the account's week next resets.
 Usage = namedtuple("Usage", "out_until percent seen week", defaults=(None,) * 4)
+
+
+class Blocked(sync.Unsure):
+    """Claude could not be opened, or did not stay open. Nothing is tried again by itself after this: a program that keeps
+    trying what a computer stops looks like an attack, and gets the computer cut off."""
 
 
 def account_name(profile):
@@ -701,7 +707,10 @@ def switch(system, state_dir, target, source, say):
             system.open(source or target)  # Never leave the person with Claude closed.
             raise
         say(f"Opening Claude on {account_name(target)}…")
-        system.open(target)
+        try:
+            system.open(target)
+        except OSError as e:
+            raise Blocked(f"This computer did not let Claude open ({e}).") from e
 
 
 def add(system, name):
@@ -886,12 +895,28 @@ def come_back(system, state_dir, say):
         go(system, state_dir, account_name(last), say)
 
 
-def survive_restarts(system):
-    """Have the switcher open when the person signs in to this computer, so that a restart brings everything back."""
+def survive_restarts(system, state_dir):
+    """Have the switcher open when the person signs in to this computer, so that a restart brings everything back. If the
+    computer refuses that, or something takes the entry away again, that is final. Returns what to tell the person then."""
+    file = state_dir / STARTUP
+    known = sync.read(file) if file.exists() else {}
+    if known.get("stopped"):
+        return [known["stopped"]]
     python = Path(sys.executable)
     quiet = python.with_name("pythonw.exe")  # Windows: the Python without a console window.
-    system.start_at_sign_in([str(quiet if quiet.exists() else python), "-I", str(Path(__file__).resolve()),
-                             "--after-restart"])
+    stopped = None
+    try:
+        if known and not system.starts_at_sign_in():
+            stopped = "The switcher's startup entry was removed from this computer, so it is not added again."
+        else:
+            system.start_at_sign_in([str(quiet if quiet.exists() else python), "-I", str(Path(__file__).resolve()),
+                                     "--after-restart"])
+    except OSError as e:
+        stopped = f"This computer refused the switcher's startup entry ({e}), so it is not tried again."
+    if stopped:
+        stopped += " After a restart, open the switcher yourself."
+    sync.save(file, {"stopped": stopped})
+    return [stopped] if stopped else []
 
 
 def count_down(plan, held, say):
@@ -913,20 +938,27 @@ def move(system, state_dir, plan, say, held=(), failed=None):
         return  # A chat got an answer meanwhile, or another account came first.
     try:
         go(system, state_dir, plan.name, say, plan.chosen)
+    except Blocked:
+        raise
     except sync.Unsure:
         if any(p.running for p in system.data_folders()):
             raise
-        go(system, state_dir, plan.name, say, plan.chosen)  # Claude closed while starting; maybe nobody is here to see it.
+        try:  # Claude closed while starting, and maybe nobody is here to see it. Once more, and then never by itself.
+            go(system, state_dir, plan.name, say, plan.chosen)
+        except sync.Unsure as e:
+            raise Blocked(str(e)) from e
 
 
 class Window:
-    def __init__(self, system, state_dir, after_restart):
+    def __init__(self, system, state_dir, after_restart, trouble):
         import tkinter
         from tkinter import simpledialog, ttk
         self.system, self.state_dir, self.ttk = system, state_dir, ttk
         self.simpledialog = simpledialog
         self.done, self.working, self.looking, self.usage, self.lines = queue.Queue(), False, False, {}, []
         self.plan, self.looked, self.rest_until = None, 0, 0  # plan: while it is counting down.
+        self.trouble = trouble  # Lines that stay in the window.
+        self.blocked = False  # Whether this computer stopped Claude from opening. Only the person tries again then.
         self.held, self.failed, self.tries, self.reserved = set(), {}, {}, set()
         self.read_until = time.time() - WEEK  # The chats have been read for limit stops up to here.
         self.top = tkinter.Tk()
@@ -975,7 +1007,7 @@ class Window:
                 self.ttk.Button(self.rows, text="Reserve", width=8, state=state,
                                 command=lambda n=name: self.reserve(n)).grid(row=index, column=2, padx=(8, 0))
         self.add_button.configure(state=state)
-        self.elsewhere.set("\n".join(self.lines))
+        self.elsewhere.set("\n".join(self.lines + self.trouble))
         if self.plan:
             self.hold_button.grid()
         else:
@@ -1070,7 +1102,7 @@ class Window:
 
     def look(self, say):
         plan = self.read()
-        if plan and time.time() > self.rest_until:
+        if plan and not self.blocked and time.time() > self.rest_until:
             wait = held_until(self.state_dir)
             if wait > time.time():
                 say(f"{plan.why} A chat is doing something that must not be cut off, so Claude moves to {plan.name} at "
@@ -1086,6 +1118,9 @@ class Window:
         self.done.put(("counted", None))
         try:
             move(self.system, self.state_dir, plan, say, self.held, self.failed)
+        except Blocked as e:
+            self.blocked = True
+            raise sync.Unsure(f"{e} The switcher does nothing more by itself now. Press Switch to try again.") from e
         except Exception as e:
             self.failed[plan.name] = self.failed.get(plan.name, 0) + 1
             self.tries[plan.key] = self.tries.get(plan.key, 0) + 1
@@ -1132,6 +1167,7 @@ class Window:
         def job(say):
             self.check_usage(say)  # Before leaving: this is when the limit is freshest.
             go(self.system, self.state_dir, name, say)
+            self.blocked = False
         self.work(job)
 
     def add(self):
@@ -1210,8 +1246,7 @@ def main():
                 if not first:
                     ask(state_dir, None)  # It is open already; that one comes to the front.
                     return
-                survive_restarts(system)
-                Window(system, state_dir, args.after_restart).top.mainloop()
+                Window(system, state_dir, args.after_restart, survive_restarts(system, state_dir)).top.mainloop()
     except sync.Unsure as e:
         sys.exit(f"FAILED: {e}" if args.try_out else str(e))
 

@@ -1194,6 +1194,9 @@ class Mac(Desktop):
 
     AT_SIGN_IN = Path.home() / "Library/LaunchAgents/local.switch-claude-account.plist"
 
+    def starts_at_sign_in(self):
+        return self.AT_SIGN_IN.exists()
+
     def start_at_sign_in(self, command):
         """macOS lists this in System Settings under Login Items, where the person can turn it off for good."""
         entry = plistlib.dumps({"Label": self.AT_SIGN_IN.stem, "ProgramArguments": command, "RunAtLoad": True,
@@ -1448,28 +1451,23 @@ class Windows(Desktop):
 
     AT_SIGN_IN = r"Software\Microsoft\Windows\CurrentVersion\Run", "Switch Claude Account"
 
+    def starts_at_sign_in(self):
+        """The startup entry's command line, or None."""
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.AT_SIGN_IN[0]) as run:
+                return winreg.QueryValueEx(run, self.AT_SIGN_IN[1])[0]
+        except FileNotFoundError:
+            return None
+
     def start_at_sign_in(self, command):
-        """Task Manager lists this under Startup apps, where the person can turn it off for good. Not on a computer of an
-        organization: security software there watches for scripts that add themselves to startup."""
-        if self.of_an_organization():
-            return
+        """The current user's own startup list, as ordinary programs use it: nothing hidden, no administrator. Task Manager
+        shows it under Startup apps, where the person can turn it off for good."""
         import winreg
         (key, name), line = self.AT_SIGN_IN, subprocess.list2cmdline(command)
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as run:
-            try:
-                known = winreg.QueryValueEx(run, name)[0]
-            except FileNotFoundError:
-                known = None
-            if known != line:
+        if self.starts_at_sign_in() != line:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as run:
                 winreg.SetValueEx(run, name, 0, winreg.REG_SZ, line)
-
-    def of_an_organization(self):
-        """Whether this computer is joined to a work or school domain, or the person signed in to it with such an account."""
-        ctypes, wintypes, k, _ = self.win32()
-        domain = ctypes.create_unicode_buffer(256)
-        k.GetComputerNameExW(2, domain, ctypes.byref(wintypes.DWORD(len(domain))))  # 2: ComputerNameDnsDomain.
-        person, computer = (os.environ.get(name, "").upper() for name in ("USERDOMAIN", "COMPUTERNAME"))
-        return bool(domain.value) or person != computer
 
     def frozen(self, pid):
         """Whether Windows counts one of this process's windows as not responding."""
