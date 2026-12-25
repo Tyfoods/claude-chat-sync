@@ -884,9 +884,9 @@ def try_out(system, say):
             if profile.running and profile.pid:
                 system.quit(profile)
         system.only = None
+    time.sleep(5)  # The last of Claude's processes end, and let go of the folder, a moment after it quits.
     if {p.root: p.pid for p in system.data_folders() if p.running} != own:
         raise sync.Unsure("Your own Claude did not stay open as it was.")
-    time.sleep(5)  # The last of Claude's processes let go of the folder a moment after it quits.
     shutil.rmtree(base, ignore_errors=True)  # After a failure it stays for a look, until the next tryout.
     say("PASSED. Switching works on this computer. " + (
         f"Something still has a throwaway file open, so delete {base} later." if base.exists()
