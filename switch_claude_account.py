@@ -433,6 +433,26 @@ def standstill(profiles, usage, reserved=()):
             + (f" Press Sign in for: {', '.join(waiting)}." if waiting else ""))
 
 
+def sign_in_due(system, profiles):
+    """What to tell the person if Claude has noted that the open account's sign-in is too old, or None. It goes on
+    working, but Remote Control needs a new one."""
+    for profile in profiles:
+        if profile.running and signed_in(profile):
+            due = False
+            for folder in system.logs():
+                with sync.open_source(folder / "main.log") as log:
+                    log.seek(max(0, (folder / "main.log").stat().st_size - TAIL // 4))
+                    for line in log.read().decode("utf-8", "replace").split("\n"):
+                        if f"latched session_stale_relogin for cacheKey=acct:{profile.account}|" in line:
+                            due = True
+                        elif "[signin] cookie sessionKey set" in line:
+                            due = False
+            if due:
+                return (f"Claude wants you to sign in again on {account_name(profile)}. Until you do, your phone and your "
+                        "other computers may not reach the chats here.")
+    return None
+
+
 def own_disks():
     """Windows: the disks of this computer, network disks left out. Google Drive appears as one, under any free letter."""
     if os.name != "nt":
@@ -1273,7 +1293,9 @@ class Window:
                     f"{clock(wait)}. Press Switch to move now.")
             else:
                 self.done.put(("move", plan))
-        why = None if plan else standstill(self.system.data_folders(), self.usage, in_reserve(self.state_dir))
+        profiles = self.system.data_folders()
+        why = None if plan else (standstill(profiles, self.usage, in_reserve(self.state_dir))
+                                 or sign_in_due(self.system, profiles))
         if why != self.why:
             self.why = why
             say(why or "")
