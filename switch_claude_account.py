@@ -41,6 +41,7 @@ import sync_claude_chats as sync  # noqa: E402
 SETTINGS = "claude_desktop_config.json"
 USAGE = "usage.json"
 ADDED = "added.json"  # When "Add account" had a second Claude open.
+GIVEN_NAME = "switcher-name.txt"  # In an account's folder: the name to show for it, if not the folder's.
 ASKED = "asked.json"  # What --ask leaves for the open window.
 ASK_AGE = 10 * 60  # A switch in progress can keep the window from answering for a few minutes.
 HOLD = "hold.json"  # What --hold leaves for it.
@@ -77,6 +78,10 @@ Usage = namedtuple("Usage", "out_until percent seen week", defaults=(None,) * 4)
 
 
 def account_name(profile):
+    """The name given with --rename, else that of its folder, which stays as it is: chats remember their folder's path."""
+    given = profile.root / GIVEN_NAME
+    if given.exists():
+        return given.read_text(encoding="utf-8")
     return profile.root.name.removeprefix("Claude-").replace("-", " ") if profile.added else "Main"
 
 
@@ -92,6 +97,14 @@ def find(system, name):
         if account_name(profile).lower() == " ".join(name.replace("-", " ").split()).lower():
             return profile
     raise sync.Unsure(f"There is no account named {name}.")
+
+
+def rename(system, name, new):
+    profile, new = find(system, name), folder_name(new).replace("-", " ")
+    if any(account_name(p).lower() == new.lower() and p.root != profile.root for p in system.data_folders()):
+        raise sync.Unsure(f"There already is an account named {new}.")
+    (profile.root / GIVEN_NAME).write_text(new, encoding="utf-8")
+    return new
 
 
 def signed_in(profile):
@@ -630,7 +643,11 @@ def switch(system, state_dir, target, source, say):
 
 def add(system, name):
     """Make the data folder for another account, with your app settings but no sign-in."""
-    root = system.new_folder(folder_name(name))
+    folder = folder_name(name)
+    root = system.new_folder(folder)
+    known = next((p for p in system.data_folders() if account_name(p).lower() == folder.replace("-", " ").lower()), None)
+    if known:
+        return known
     if not root.exists():
         root.mkdir(mode=0o700, parents=True)
         main = next((p.root for p in system.data_folders() if not p.added and (p.root / SETTINGS).exists()), None)
@@ -1041,6 +1058,7 @@ def main():
     choice.add_argument("--list", action="store_true", help="show each account and its usage")
     choice.add_argument("--switch", metavar="NAME", help="switch to this account")
     choice.add_argument("--add", metavar="NAME", help="add an account and open it beside this one to sign in")
+    choice.add_argument("--rename", metavar=("NAME", "NEW"), nargs=2, help="show an account under another name")
     choice.add_argument("--ask", metavar="NAME", help="have the open window switch to this account; for a chat in Claude")
     choice.add_argument("--hold", metavar="MINUTES", type=int, help="make no switch by itself for this long (at most "
                         f"{HOLD_LONGEST}); for a chat running something that must not be cut off, such as an install")
@@ -1066,6 +1084,8 @@ def main():
                     raise sync.Unsure("The switcher is not open on this computer. Open Switch Claude Account first.")
             ask(state_dir, name)
             print(f"Asked. The switcher closes Claude and opens it on {name} within a minute.")
+        elif args.rename:
+            print(f"{args.rename[0]} is now shown as {rename(system, *args.rename)}.")
         elif args.hold is not None:
             print(f"No switch by itself before {clock(hold(state_dir, args.hold))}. The person can still press Switch.")
         elif args.share:
