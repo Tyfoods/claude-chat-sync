@@ -314,7 +314,7 @@ def clock(at):
 
 
 def status(profile, usage, reserved=()):
-    if not profile.account:
+    if not signed_in(profile):
         return "Not signed in yet"
     use = usage.get(profile.account, Usage())
     text = f"Out of usage until {clock(use.out_until)}" if use.out_until else "No usage limit seen"
@@ -341,6 +341,17 @@ def next_account(profiles, current, usage, failed, reserved=()):
                 profile.account)
     return min((p for p in profiles if signed_in(p) and p.account != current.account and p.account not in reserved
                 and not usage.get(p.account, Usage()).out_until), key=order, default=None)
+
+
+def nobody_left(profiles, usage, reserved=()):
+    """Why Claude stays on an account that is out of usage, or None if it is not out or another one can take over."""
+    current = next((p for p in profiles if p.running and signed_in(p)), None)
+    out_until = current and usage.get(current.account, Usage()).out_until
+    if not out_until or next_account(profiles, current, usage, {}, reserved):
+        return None
+    waiting = [account_name(p) for p in profiles if not signed_in(p) and p.account not in reserved]
+    return (f"{account_name(current)} is out of usage until {clock(out_until)}, and no other account can take over yet."
+            + (f" Press Sign in for: {', '.join(waiting)}." if waiting else ""))
 
 
 def own_disks():
@@ -681,7 +692,7 @@ def switch(system, state_dir, target, source, say):
         running = running_since()
         for profile in system.data_folders():
             if profile.running:
-                say(f"Closing Claude on {account_name(profile)}…{system.QUIT_TIP}")
+                say(f"Closing Claude on {account_name(profile)}…")
                 if not system.quit(profile):
                     raise sync.Unsure("Claude is still open. Quit it yourself, then switch again.")
         try:
@@ -955,7 +966,7 @@ class Window:
             self.ttk.Label(text, text=name, font=("TkDefaultFont", 14, "bold")).grid(sticky="w")
             self.ttk.Label(text, text=status(profile, self.usage, self.reserved)).grid(sticky="w")
             aside = profile.account in self.reserved
-            label = ("Sign in" if not profile.account else "Use" if aside else
+            label = ("Use" if aside else "Sign in" if not signed_in(profile) else
                      "Refresh chats" if profile.running else "Switch")
             press = self.use if aside else self.go
             self.ttk.Button(self.rows, text=label, width=14, state=state, command=lambda n=name, do=press: do(n)).grid(
@@ -1066,6 +1077,8 @@ class Window:
                     f"{clock(wait)}. Press Switch to move now.")
             else:
                 self.done.put(("move", plan))
+        elif stuck := not plan and nobody_left(self.system.data_folders(), self.usage, in_reserve(self.state_dir)):
+            say(stuck)
 
     def move(self, plan, say):
         if not count_down(plan, self.held, say):

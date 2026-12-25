@@ -23,6 +23,7 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -1084,7 +1085,6 @@ class Desktop:
 class Mac(Desktop):
     SETTLE, SETTLE_TIP = 120, "You can use it now."
     FIRST_RUN_WAIT = 0
-    QUIT_TIP = ' If Claude asks, press "Quit anyway": its work carries on after the switch.'
     APP = "/Applications/Claude.app"
     UPDATER = "com.anthropic.claudefordesktop.ShipIt"
     SUPPORT = Path.home() / "Library/Application Support"
@@ -1210,10 +1210,12 @@ class Mac(Desktop):
         subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Claude chats"'])
 
     def quit(self, profile):
-        """Ask Claude to quit, as with Cmd-Q: it still asks before stopping running work. False if it stayed open."""
-        subprocess.run(["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit");'
-                        f"$.NSRunningApplication.runningApplicationWithProcessIdentifier({profile.pid}).terminate"],
-                       check=True, stdout=subprocess.DEVNULL)
+        """Ask Claude to quit with the signal it answers with its own orderly quit. Cmd-Q would make it ask first whether
+        to stop running work, and wait for as long as nobody is there to answer. False if it stayed open."""
+        try:
+            os.kill(profile.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True  # It has already quit.
         deadline = time.monotonic() + QUIT_WAIT
         while subprocess.run(["ps", "-p", str(profile.pid)], capture_output=True).returncode == 0:
             if time.monotonic() > deadline:
@@ -1238,7 +1240,6 @@ class Windows(Desktop):
     SETTLE_TIP = ("Please don't click in it until this says it is ready, in about 3 minutes: Windows can close an app that "
                   "is clicked while it is frozen.")
     FIRST_RUN_WAIT = 5 * 60  # How long a new account gets to download Claude Code and run it once, which is slow.
-    QUIT_TIP = ""  # Windows' request to close does not make Claude ask.
     # Claude Code's command line is also claude.exe, so Desktop is recognised by where it is installed.
     DESKTOP_EXE = re.compile(
         r"\\WindowsApps\\Claude_[^\\]+\\app\\claude\.exe$|\\AnthropicClaude\\(?:app-[^\\]+\\)?claude\.exe$", re.I)
